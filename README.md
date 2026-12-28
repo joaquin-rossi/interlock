@@ -21,6 +21,6 @@ A separate tool is planned for each language, all with the same two commands:
 - `emit`: turn source code into `.ilock` files.
 - `diff`: compare two sets of `.ilock` files to see what could break callers.
 
-| Language               | Tool             |
-| ---------------------- | ---------------- |
-| [Java](java/README.md) | `interlock-java` |
+| Language                     | Tool             |
+| ---------------------------- | ---------------- |
+| [Java](tools/java/README.md) | `interlock-java` |

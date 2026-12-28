@@ -1,6 +1,6 @@
 # interlock-java
 
-The Java tool for [interlock](../README.md).
+The Java tool for [interlock](../../README.md).
 
 ## Files
 
