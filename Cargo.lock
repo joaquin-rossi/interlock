@@ -288,6 +288,7 @@ dependencies = [
  "cafebabe",
  "cesu8",
  "clap",
+ "java-signatures",
  "jimage-rs",
  "tempfile",
  "tree-sitter",
@@ -300,6 +301,12 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "java-signatures"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74a46af37134a0bbcf0fe18724d8970441e6bd461a5611c3b473dfaddda4a6c9"
 
 [[package]]
 name = "jimage-rs"

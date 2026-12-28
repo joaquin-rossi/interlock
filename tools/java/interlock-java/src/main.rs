@@ -1,7 +1,12 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use interlock_java::{diff, emit, java_home, write_files};
 
 /// Describes the public interface of Java packages.
 #[derive(Parser)]
@@ -19,28 +24,65 @@ enum Action {
         source: PathBuf,
         /// The classpath used to compile the code.
         #[arg(long, default_value = "")]
-        classpath: std::ffi::OsString,
+        classpath: OsString,
+    },
+    /// List what changed for callers between two folders of .ilock files.
+    ///
+    /// The exit code is 1 if anything is graded "break".
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+        /// The classpath used to compile the old version.
+        #[arg(long, default_value = "")]
+        old_classpath: OsString,
+        /// The classpath used to compile the new version.
+        #[arg(long, default_value = "")]
+        new_classpath: OsString,
     },
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            ExitCode::from(2)
+    run(Cli::parse()).unwrap_or_else(|error| {
+        eprintln!("error: {error:#}");
+        ExitCode::from(2)
+    })
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Action::Emit { source, classpath } => {
+            let output = emit(&source, &split(&classpath), &java_home()?)?;
+            for warning in &output.warnings {
+                eprintln!("warning: {warning}");
+            }
+            write_files(&source, &output.files)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Action::Diff {
+            old,
+            new,
+            old_classpath,
+            new_classpath,
+        } => {
+            let report = diff(
+                &old,
+                &new,
+                &split(&old_classpath),
+                &split(&new_classpath),
+                &java_home()?,
+            )?;
+            print!("{report}");
+            Ok(if report.is_breaking() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
-    let Action::Emit { source, classpath } = cli.command;
-    let classpath: Vec<PathBuf> = std::env::split_paths(&classpath)
+fn split(classpath: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(classpath)
         .filter(|path| !path.as_os_str().is_empty())
-        .collect();
-    let output = interlock_java::emit(&source, &classpath, &interlock_java::java_home()?)?;
-    for warning in &output.warnings {
-        eprintln!("warning: {warning}");
-    }
-    interlock_java::write_files(&source, &output.files)
+        .collect()
 }

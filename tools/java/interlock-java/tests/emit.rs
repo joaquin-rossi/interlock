@@ -236,3 +236,132 @@ fn files_for_packages_that_are_gone_are_removed() {
     assert!(source.join("p.java.ilock").exists());
     assert!(!source.join("old.java.ilock").exists());
 }
+
+#[test]
+fn nested_types_of_package_private_parents_are_listed_under_the_types_that_inherit_them() {
+    let text = package(&[
+        "public class A extends B<String> { public Node<Integer> first() { return null; } }",
+        "class B<T> {
+           public static class Node<E> { public Node<E> next() { return null; } }
+           public Node<T> node() { return null; }
+           static class Internal {}
+         }",
+        "public class C extends B<Long> {}",
+        "public class D implements E {} interface E { class Inner { Inner() {} } }",
+    ]);
+    assert_eq!(
+        text,
+        "package p;
+
+public class A {
+  public A();
+
+  public Node<Integer> first();
+
+  public static class Node<E> {
+    public Node();
+
+    public Node<E> next();
+  }
+
+  public Node<String> node();
+}
+
+public class C {
+  public C();
+
+  public static class Node<E> {
+    public Node();
+
+    public A.Node<E> next();
+  }
+
+  public A.Node<Long> node();
+}
+
+public class D {
+  public D();
+
+  public static class Inner {}
+}
+"
+    );
+}
+
+#[test]
+fn a_method_that_outsiders_cannot_implement_prevents_extending() {
+    let class = |members: &str| {
+        package(&[&format!(
+            "public abstract class A {{ protected void p() {{}} {members} }}"
+        )])
+    };
+    assert!(class("void hidden() {}").contains("public A();"));
+    let closed = class("abstract void hidden();");
+    assert_eq!(closed, "package p;\n\npublic abstract class A {}\n");
+
+    // A subclass in the package can implement it, and then be extended.
+    let text = package(&[
+        "public abstract class A { abstract void hidden(); }",
+        "public abstract class B extends A { void hidden() {} }",
+    ]);
+    assert!(!text.contains("A();"));
+    assert!(text.contains("public B();"));
+}
+
+#[test]
+fn type_variables_with_the_same_name_are_kept_apart() {
+    let text = package(&[
+        "public class A<U> extends B<U> {}",
+        "class B<T> { public <U> U pick(T a, U b) { return b; } }",
+    ]);
+    assert!(text.contains("public <U2> U2 pick(U a, U2 b);"), "{text}");
+}
+
+#[test]
+fn modules_can_be_imported() {
+    // `java.se` has no packages of its own, only modules that it passes on.
+    let text = package(&[
+        "import module java.base;\nimport module java.se;\nimport java.util.List;
+         /** Doc. */
+         public class A { public List<Connection> a(Path p) { return null; } }",
+    ]);
+    assert!(text.contains("import java.nio.file.Path;"), "{text}");
+    assert!(text.contains("import java.sql.Connection;"), "{text}");
+    assert!(text.contains("/** Doc. */"), "{text}");
+
+    let output = run(&[
+        (
+            "module-info.java",
+            "module m { exports p; exports q to other; }",
+        ),
+        ("p/A.java", "package p; public class A {}"),
+        (
+            "r/B.java",
+            "package r; import module m; public class B extends A {}",
+        ),
+    ])
+    .unwrap();
+    assert!(output.files[Path::new("r.java.ilock")].contains("import p.A;"));
+
+    let error = run(&[(
+        "p/A.java",
+        "package p; import module nope; public class A {}",
+    )]);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("cannot find module nope"), "{error}");
+}
+
+#[test]
+fn nested_types_can_extend_the_hidden_type_that_contains_them() {
+    let text = package(&[
+        "class A { public static class N extends A { public void n() {} } public void a() {} }",
+        "public class B extends A {}",
+        "class C { public static class M extends D {} }",
+        "class D { public static class O extends C {} }",
+        "public class E extends C {}",
+        "public class F extends D {}",
+    ]);
+    assert_eq!(text.matches("class N ").count(), 1, "{text}");
+    assert_eq!(text.matches("class M ").count(), 1, "{text}");
+    assert_eq!(text.matches("class O ").count(), 1, "{text}");
+}

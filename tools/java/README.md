@@ -62,3 +62,5 @@ The grades are:
 - `break`: breaks normal use.
 
 Javadoc changes are listed without a grade, for a person to review.
+
+The exit code is 1 if anything is graded `break`.

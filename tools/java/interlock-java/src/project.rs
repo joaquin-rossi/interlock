@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::{
-    classes::Library,
+    classes::{Library, Module},
     consts::{Const, parse_literal},
 };
 
@@ -23,7 +24,7 @@ pub struct ClassName {
 }
 
 impl ClassName {
-    fn new(package: &str, name: &str) -> Self {
+    pub fn new(package: &str, name: &str) -> Self {
         Self {
             package: package.to_owned(),
             path: vec![name.to_owned()],
@@ -36,7 +37,7 @@ impl ClassName {
         member
     }
 
-    fn from_binary(name: &str) -> Self {
+    pub fn from_binary(name: &str) -> Self {
         let (package, class) = name.rsplit_once('/').unwrap_or(("", name));
         Self {
             package: package.replace('/', "."),
@@ -44,7 +45,7 @@ impl ClassName {
         }
     }
 
-    fn binary(&self) -> String {
+    pub fn binary(&self) -> String {
         format!("{}/{}", self.package.replace('.', "/"), self.path.join("$"))
     }
 
@@ -93,6 +94,8 @@ pub struct Source {
     path: PathBuf,
     text: String,
     tree: Tree,
+    /// `import module a.b;`
+    modules: Vec<String>,
 }
 
 struct Unit<'a> {
@@ -105,6 +108,8 @@ struct Unit<'a> {
     /// `import static a.b.C.D;`, as `(a.b.C, D)`.
     static_imports: Vec<(String, String)>,
     static_wildcards: Vec<String>,
+    /// The packages that come from `import module`.
+    module_packages: Vec<String>,
 }
 
 pub struct Type<'a> {
@@ -113,7 +118,7 @@ pub struct Type<'a> {
     pub node: Node<'a>,
     pub outer: Option<TypeId>,
     unit: usize,
-    type_params: Vec<String>,
+    pub type_params: Vec<String>,
 }
 
 impl Type<'_> {
@@ -136,45 +141,81 @@ pub struct Scope {
     ty: Option<TypeId>,
     /// In a type's header, its own members aren't in scope yet.
     header: bool,
-    method_vars: Vec<String>,
+    pub method_vars: Vec<String>,
 }
 
 pub struct Project<'a> {
+    pub generated: bool,
     units: Vec<Unit<'a>>,
     pub types: Vec<Type<'a>>,
     by_name: HashMap<ClassName, TypeId>,
     /// The doc comment of each package that has a `package-info.java`.
     pub package_docs: HashMap<String, String>,
-    library: &'a Library,
+    /// The modules declared in the sources.
+    modules: HashMap<String, Module>,
+    pub library: &'a Library,
     supers: RefCell<HashMap<TypeId, Rc<Supers>>>,
     evaluating: RefCell<HashSet<usize>>,
 }
 
-pub fn read_sources(root: &Path) -> Result<Vec<Source>> {
+/// Reads every file whose name ends with `suffix`. `prepare` adjusts the text before it is parsed.
+pub fn read_sources(
+    root: &Path,
+    suffix: &str,
+    prepare: fn(String) -> String,
+) -> Result<Vec<Source>> {
     let mut paths = Vec::new();
-    find_files(root, ".java", &mut paths)?;
+    find_files(root, suffix, &mut paths)?;
     paths.sort();
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_java::LANGUAGE.into())?;
     let mut sources = Vec::new();
     for path in paths {
-        if path
-            .file_name()
-            .is_some_and(|name| name == "module-info.java")
-        {
-            continue;
-        }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
-        let tree = parser
-            .parse(&text, None)
-            .context("the parser gave no result")?;
-        if let Some(error) = find_error(tree.root_node()) {
-            bail!("{}: cannot parse this Java code", position(&path, error));
-        }
-        sources.push(Source { path, text, tree });
+        let mut text = prepare(text);
+        let mut modules = Vec::new();
+        let tree = loop {
+            let tree = parser
+                .parse(&text, None)
+                .context("the parser gave no result")?;
+            let Some(error) = find_error(tree.root_node()) else {
+                break tree;
+            };
+            // The grammar doesn't know these imports, so they are read here and blanked out.
+            let row = error.start_position().row;
+            let Some((range, module)) = module_import(&text, row) else {
+                bail!("{}: cannot parse this Java code", position(&path, error));
+            };
+            modules.push(module);
+            text.replace_range(range.clone(), &" ".repeat(range.len()));
+        };
+        sources.push(Source {
+            path,
+            text,
+            tree,
+            modules,
+        });
     }
     Ok(sources)
+}
+
+/// Finds `import module a.b;` in a line.
+fn module_import(text: &str, row: usize) -> Option<(Range<usize>, String)> {
+    let start = text.split_inclusive('\n').take(row).map(str::len).sum();
+    let line = text[start..].lines().next()?;
+    let mut offset = 0;
+    for statement in line.split_inclusive(';') {
+        let words: Vec<&str> = statement.trim_end_matches(';').split_whitespace().collect();
+        if let ["import", "module", name] = words[..]
+            && statement.ends_with(';')
+        {
+            let start = start + offset;
+            return Some((start..start + statement.len(), name.to_owned()));
+        }
+        offset += statement.len();
+    }
+    None
 }
 
 pub fn find_files(directory: &Path, suffix: &str, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -241,12 +282,15 @@ pub fn type_kind(node: Node) -> Option<Kind> {
 }
 
 impl<'a> Project<'a> {
-    pub fn new(sources: &'a [Source], library: &'a Library) -> Result<Self> {
+    /// `generated` is for `.ilock` files, which list everything that Java would otherwise imply.
+    pub fn new(sources: &'a [Source], library: &'a Library, generated: bool) -> Result<Self> {
         let mut project = Self {
+            generated,
             units: Vec::new(),
             types: Vec::new(),
             by_name: HashMap::new(),
             package_docs: HashMap::new(),
+            modules: HashMap::new(),
             library,
             supers: RefCell::default(),
             evaluating: RefCell::default(),
@@ -254,7 +298,60 @@ impl<'a> Project<'a> {
         for source in sources {
             project.add_source(source)?;
         }
+        for index in 0..project.units.len() {
+            project.units[index].module_packages = project.module_packages(index)?;
+        }
         Ok(project)
+    }
+
+    /// The packages exported by the modules that a file imports, and by the ones that they pass on.
+    fn module_packages(&self, unit: usize) -> Result<Vec<String>> {
+        let source = self.units[unit].source;
+        let mut packages = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue = source.modules.clone();
+        while let Some(name) = queue.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let module = match self.modules.get(&name) {
+                Some(module) => module,
+                None => self.library.module(&name)?.with_context(|| {
+                    format!(
+                        "{}: cannot find module {name}; is a library missing from --classpath?",
+                        source.path.display()
+                    )
+                })?,
+            };
+            packages.extend(module.exports.iter().cloned());
+            queue.extend(module.transitive.iter().cloned());
+        }
+        Ok(packages)
+    }
+
+    fn add_module(&mut self, node: Node, source: &str) {
+        let name = |node: Node, field| {
+            let name = node.child_by_field_name(field);
+            name.map(|n| dotted(n, source)).unwrap_or_default()
+        };
+        let mut module = Module {
+            name: name(node, "name"),
+            ..Module::default()
+        };
+        let body = node.child_by_field_name("body");
+        for directive in body.map(children).unwrap_or_default() {
+            match directive.kind() {
+                // Exports to specific modules aren't for everyone.
+                "exports_module_directive" if child(directive, "to").is_none() => {
+                    module.exports.push(name(directive, "package"));
+                }
+                "requires_module_directive" if contains(directive, &["transitive"]) => {
+                    module.transitive.push(name(directive, "module"));
+                }
+                _ => {}
+            }
+        }
+        self.modules.insert(module.name.clone(), module);
     }
 
     fn add_source(&mut self, source: &'a Source) -> Result<()> {
@@ -266,6 +363,7 @@ impl<'a> Project<'a> {
             wildcards: vec!["java.lang".into()],
             static_imports: Vec::new(),
             static_wildcards: Vec::new(),
+            module_packages: Vec::new(),
         };
         let mut types = Vec::new();
         for node in children(source.tree.root_node()) {
@@ -279,7 +377,7 @@ impl<'a> Project<'a> {
             match node.kind() {
                 "package_declaration" => {
                     unit.package = name();
-                    if source.path.ends_with("package-info.java")
+                    if (self.generated || source.path.ends_with("package-info.java"))
                         && let Some(doc) = doc_comment(node, &source.text)
                     {
                         self.package_docs.insert(unit.package.clone(), doc);
@@ -303,6 +401,7 @@ impl<'a> Project<'a> {
                         }
                     }
                 }
+                "module_declaration" => self.add_module(node, &source.text),
                 _ if type_kind(node).is_some() => types.push(node),
                 _ => {}
             }
@@ -361,10 +460,6 @@ impl<'a> Project<'a> {
 
     pub fn doc(&self, ty: TypeId, node: Node) -> Option<String> {
         doc_comment(node, &self.units[self.types[ty].unit].source.text)
-    }
-
-    pub fn position(&self, ty: TypeId, node: Node) -> String {
-        position(&self.units[self.types[ty].unit].source.path, node)
     }
 
     pub fn same_file(&self, a: TypeId, b: TypeId) -> bool {
@@ -544,6 +639,12 @@ impl<'a> Project<'a> {
                 && let Some(member) = self.member_type(&class, name)?
             {
                 return Ok(Some(Piece::Class(member)));
+            }
+        }
+        for package in &unit.module_packages {
+            let class = ClassName::new(package, name);
+            if self.is_public(&class)? {
+                return Ok(Some(Piece::Class(class)));
             }
         }
         Ok(None)
@@ -1060,7 +1161,7 @@ impl<'a> Project<'a> {
                     None => self
                         .library
                         .get(&owner.binary())?
-                        .and_then(|class| class.fields.get(&field).cloned().flatten()),
+                        .and_then(|class| class.fields.get(&field)?.value.clone()),
                 }
             }
             kind => parse_literal(kind, self.source_text(scope, node)),

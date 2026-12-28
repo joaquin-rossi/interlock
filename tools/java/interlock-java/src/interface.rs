@@ -32,12 +32,13 @@ pub enum Body {
 
 pub struct Interface<'a> {
     project: &'a Project<'a>,
-    visible: Vec<bool>,
+    pub visible: Vec<bool>,
     /// Types that code outside the package can extend, directly or through a subclass.
-    extendable: Vec<bool>,
+    pub extendable: Vec<bool>,
     /// Types that aren't visible themselves, but that a visible member uses.
     exposed: HashSet<TypeId>,
-    pub warnings: Vec<String>,
+    /// The visible types that inherit from each type that isn't visible, through others like it.
+    heirs: Vec<Vec<TypeId>>,
 }
 
 /// What the type variables of a package-private parent stand for.
@@ -73,11 +74,14 @@ impl<'a> Interface<'a> {
             visible: vec![false; count],
             extendable: vec![false; count],
             exposed: HashSet::new(),
-            warnings: Vec::new(),
+            heirs: vec![Vec::new(); count],
         };
         // Each depends on the other through nested types, so repeat until nothing changes.
         loop {
             let mut changed = false;
+            for id in 0..count {
+                interface.heirs[id] = interface.find_heirs(id, &subtypes);
+            }
             for id in 0..count {
                 let visible = interface.is_visible(id);
                 let extendable = visible && interface.is_directly_extendable(id)
@@ -98,7 +102,102 @@ impl<'a> Interface<'a> {
         let access = self.project.access(ty.outer, ty.node);
         match ty.outer {
             None => access == Access::Public,
-            Some(outer) => self.visible[outer] && self.reaches(access, outer),
+            Some(outer) => {
+                self.visible[outer] && self.reaches(access, outer)
+                    || self.heir(id).is_some() && !self.visible[outer]
+            }
+        }
+    }
+
+    /// The first visible type that inherits this nested type from one that isn't visible.
+    fn heir(&self, id: TypeId) -> Option<TypeId> {
+        let ty = &self.project.types[id];
+        let outer = ty.outer.filter(|outer| !self.visible[*outer])?;
+        let access = self.project.access(ty.outer, ty.node);
+        let heirs = self.heirs[outer].iter().copied();
+        heirs
+            .filter(|heir| self.reaches(access, *heir))
+            // It can have its own nested type with the same name.
+            .find(|heir| {
+                let own = self.project.types[*heir].name.member(ty.simple_name());
+                self.project.find(&own).is_none()
+            })
+    }
+
+    fn find_heirs(&self, id: TypeId, subtypes: &[Vec<TypeId>]) -> Vec<TypeId> {
+        let mut heirs = Vec::new();
+        let mut queue = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(id) = queue.pop() {
+            if self.visible[id] {
+                // A type that itself goes by an inherited name can't give one to others, because
+                // they could depend on each other.
+                if self.has_visible_outers(id) {
+                    heirs.push(id);
+                }
+            } else if seen.insert(id) {
+                queue.extend(&subtypes[id]);
+            }
+        }
+        heirs.sort_unstable();
+        heirs.dedup();
+        heirs
+    }
+
+    fn has_visible_outers(&self, id: TypeId) -> bool {
+        let mut next = self.project.types[id].outer;
+        while let Some(outer) = next {
+            if !self.visible[outer] {
+                return false;
+            }
+            next = self.project.types[outer].outer;
+        }
+        true
+    }
+
+    /// The name that callers have to use for a type.
+    fn public_name(&self, name: &ClassName) -> ClassName {
+        for depth in (2..=name.path.len()).rev() {
+            let prefix = ClassName {
+                package: name.package.clone(),
+                path: name.path[..depth].to_vec(),
+            };
+            if let Some(id) = self.project.find(&prefix)
+                && self.visible[id]
+                && let Some(heir) = self.heir(id)
+            {
+                let mut public = self
+                    .public_name(&self.project.types[heir].name)
+                    .member(self.project.types[id].simple_name());
+                public.path.extend_from_slice(&name.path[depth..]);
+                return public;
+            }
+        }
+        name.clone()
+    }
+
+    fn rename(&self, pieces: &mut [Piece]) {
+        for piece in pieces {
+            match piece {
+                Piece::Class(name) => *name = self.public_name(name),
+                Piece::Annotation(pieces) => self.rename(pieces),
+                Piece::Text(_) | Piece::Var(..) => {}
+            }
+        }
+    }
+
+    /// Gives every type in these items the name that callers use.
+    fn rename_items(&self, items: &mut [Item], within: Option<&ClassName>) {
+        for item in items {
+            self.rename(&mut item.annotations);
+            self.rename(&mut item.signature);
+            if let Body::Type { name, items } = &mut item.body {
+                if let Some(within) = within {
+                    *name = within.member(&name.path[name.path.len() - 1]);
+                }
+                let name = name.clone();
+                self.rename_items(items, Some(&name));
+            }
         }
     }
 
@@ -115,14 +214,54 @@ impl<'a> Interface<'a> {
         }
         match ty.kind {
             Kind::Interface => true,
+            // Subclasses would have to implement something they can't see.
+            Kind::Class if self.has_hidden_abstract_method(id) => false,
             Kind::Class => {
                 let mut constructors = constructors(ty.node).peekable();
-                constructors.peek().is_none()
+                constructors.peek().is_none() && !self.project.generated
                     || constructors
                         .any(|node| self.project.access(Some(id), node) >= Access::Protected)
             }
             _ => false,
         }
+    }
+
+    fn has_hidden_abstract_method(&self, id: TypeId) -> bool {
+        let project = self.project;
+        let mut implemented = HashSet::new();
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let node = project.types[id].node;
+            if !modifiers(node).contains(&"abstract") {
+                return false;
+            }
+            let methods = members(node);
+            let methods = methods.iter().filter(|n| n.kind() == "method_declaration");
+            for method in methods {
+                let count = method.child_by_field_name("parameters").map_or(0, |n| {
+                    let kinds = children(n).into_iter().map(|n| n.kind());
+                    kinds.filter(|k| k.ends_with("_parameter")).count()
+                });
+                let key = (field_text_of(project, id, *method), count);
+                if !modifiers(*method).contains(&"abstract") {
+                    implemented.insert(key);
+                } else if project.access(Some(id), *method) == Access::Package
+                    && !implemented.contains(&key)
+                {
+                    return true;
+                }
+            }
+            let supers = project.supers(id).ok();
+            let parent = supers.and_then(|supers| supers.class.as_ref().and_then(|t| class_of(t)));
+            next = parent.and_then(|name| project.find(&name));
+        }
+        false
+    }
+
+    /// Whether outsiders can call the constructors of a class, if their access allows it.
+    fn has_usable_constructors(&self, id: TypeId) -> bool {
+        !modifiers(self.project.types[id].node).contains(&"abstract")
+            || !self.has_hidden_abstract_method(id)
     }
 
     fn is_type_visible(&self, name: &ClassName) -> bool {
@@ -133,13 +272,15 @@ impl<'a> Interface<'a> {
     pub fn packages(&mut self) -> Result<Vec<(String, Vec<Item>)>> {
         // Listing a type can expose others, so repeat until nothing changes.
         loop {
-            self.warnings.clear();
-            let packages = self.list_packages()?;
+            let mut packages = self.list_packages()?;
             let before = self.exposed.len();
             for (_, items) in &packages {
                 items.iter().for_each(|item| self.expose(item));
             }
             if self.exposed.len() == before {
+                for (_, items) in &mut packages {
+                    self.rename_items(items, None);
+                }
                 return Ok(packages);
             }
         }
@@ -186,7 +327,7 @@ impl<'a> Interface<'a> {
 
     fn listed_item(&mut self, id: TypeId) -> Result<Option<Item>> {
         if self.visible[id] {
-            self.type_item(id).map(Some)
+            self.type_item(id, false).map(Some)
         } else if self.exposed.contains(&id) {
             self.exposed_item(id).map(Some)
         } else {
@@ -232,12 +373,13 @@ impl<'a> Interface<'a> {
         })
     }
 
-    fn type_item(&mut self, id: TypeId) -> Result<Item> {
+    /// `moved` is for a type nested in an interface that is listed in a class instead.
+    fn type_item(&mut self, id: TypeId, moved: bool) -> Result<Item> {
         let project = self.project;
         let ty = &project.types[id];
         let scope = project.header_scope(id);
         let is_class = ty.kind == Kind::Class;
-        let in_interface = ty.outer.is_some_and(|outer| self.is_interface(outer));
+        let in_interface = ty.outer.is_some_and(|outer| self.is_interface(outer)) && !moved;
 
         let mut signature = Vec::new();
         let modifiers = modifiers(ty.node);
@@ -256,7 +398,8 @@ impl<'a> Interface<'a> {
                 "static" => !is_class || in_interface,
                 _ => false,
             };
-            if modifiers.contains(&modifier) && !implied {
+            let present = modifiers.contains(&modifier) || modifier == "static" && moved;
+            if present && !implied {
                 signature.push(text(format!("{modifier} ")));
             }
         }
@@ -343,6 +486,7 @@ impl<'a> Interface<'a> {
         // Java adds a constructor to a class that doesn't have one. It is listed after the fields.
         let mut implicit = (ty.kind == Kind::Class && constructors(ty.node).next().is_none())
             .then(|| project.access(ty.outer, ty.node))
+            .filter(|_| self.has_usable_constructors(id))
             .filter(|access| self.reaches(*access, id));
         for node in members(ty.node) {
             let is_field = matches!(node.kind(), "field_declaration" | "enum_constant");
@@ -505,6 +649,9 @@ impl<'a> Interface<'a> {
                 (key, Body::Method)
             }
             "constructor_declaration" | "compact_constructor_declaration" => {
+                if !self.has_usable_constructors(owner) {
+                    return Ok(Vec::new());
+                }
                 let ty = &project.types[owner];
                 let compact = node.kind() == "compact_constructor_declaration";
                 let canonical = ty.kind == Kind::Record
@@ -561,7 +708,7 @@ impl<'a> Interface<'a> {
             .collect()
     }
 
-    fn type_parameters(&self, scope: &Scope, node: Node) -> Result<Pieces> {
+    pub fn type_parameters(&self, scope: &Scope, node: Node) -> Result<Pieces> {
         let Some(parameters) = node.child_by_field_name("type_parameters") else {
             return Ok(Vec::new());
         };
@@ -588,7 +735,7 @@ impl<'a> Interface<'a> {
     }
 
     /// The parameters of a method, or the components of a record.
-    fn parameters(&self, scope: &Scope, node: Node) -> Result<Pieces> {
+    pub fn parameters(&self, scope: &Scope, node: Node) -> Result<Pieces> {
         let mut out = vec![text("(")];
         for (kind, name, annotations) in self.parameter_types(scope, node)? {
             if out.len() > 1 {
@@ -654,7 +801,7 @@ impl<'a> Interface<'a> {
         Ok(format!("({})", kinds.join(",")))
     }
 
-    fn throws(&self, scope: &Scope, node: Node) -> Result<Pieces> {
+    pub fn throws(&self, scope: &Scope, node: Node) -> Result<Pieces> {
         let Some(throws) = child(node, "throws") else {
             return Ok(Vec::new());
         };
@@ -747,14 +894,20 @@ impl<'a> Interface<'a> {
         let concrete = !self.is_interface(target) && !target_modifiers.contains(&"abstract");
         for node in members(project.types[hidden].node) {
             if type_kind(node).is_some() {
+                let name = field_text_of(project, hidden, node);
                 let access = project.access(Some(hidden), node);
-                if self.reaches(access, target) {
-                    self.warnings.push(format!(
-                        "{}: {} inherits this nested type from a package-private type, but it \
-                         can't be listed yet",
-                        project.position(hidden, node),
-                        project.types[target].name.path.join("."),
-                    ));
+                let own = project.types[target].name.member(&name);
+                // Types that aren't nested in something hidden list these. See `find_heirs`.
+                if self.has_visible_outers(target)
+                    && self.reaches(access, target)
+                    && project.find(&own).is_none()
+                    && keys.insert(format!("type {name}"))
+                {
+                    let nested = project.find(&project.types[hidden].name.member(&name));
+                    let moved = from_interface && !self.is_interface(target);
+                    let mut item = self.type_item(nested.context("a nested type")?, moved)?;
+                    substitute_item(&mut item, substitution);
+                    out.items.push(item);
                 }
                 continue;
             }
@@ -787,7 +940,7 @@ impl<'a> Interface<'a> {
                 if unimplemented || !keys.insert(key) {
                     continue;
                 }
-                item.signature = substitute(&item.signature, substitution);
+                substitute_item(&mut item, substitution);
                 out.items.push(item);
             }
         }
@@ -857,7 +1010,7 @@ fn is_native(modifiers: &[&str]) -> bool {
     modifiers.contains(&"native")
 }
 
-fn field_text_of(project: &Project, ty: TypeId, node: Node) -> String {
+pub fn field_text_of(project: &Project, ty: TypeId, node: Node) -> String {
     node.child_by_field_name("name")
         .map(|n| project.text(ty, n).to_owned())
         .unwrap_or_default()
@@ -892,6 +1045,32 @@ fn substitute(pieces: &[Piece], substitution: &Substitution) -> Pieces {
         }
     }
     out
+}
+
+fn substitute_item(item: &mut Item, substitution: &Substitution) {
+    if let Body::Type { items, .. } = &mut item.body {
+        items
+            .iter_mut()
+            .for_each(|item| substitute_item(item, substitution));
+    }
+    // A method's own variable can have the name of one that is about to appear next to it.
+    let is_taken = |name: &str| {
+        let mut pieces = substitution.values().flatten();
+        pieces.any(|piece| matches!(piece, Piece::Var(other, Some(_)) if other == name))
+    };
+    for piece in &mut item.signature {
+        if let Piece::Var(name, None) = piece
+            && is_taken(name)
+        {
+            let base = name.clone();
+            let mut number = 2;
+            while is_taken(name) {
+                *name = format!("{base}{number}");
+                number += 1;
+            }
+        }
+    }
+    item.signature = substitute(&item.signature, substitution);
 }
 
 /// The type arguments of `Name<A, B>`.
