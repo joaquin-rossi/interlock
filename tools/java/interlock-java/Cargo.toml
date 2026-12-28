@@ -1,0 +1,18 @@
+[package]
+name = "interlock-java"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+cafebabe = "0.9.0"
+cesu8 = "1.1.0"
+clap = { version = "4", features = ["derive"] }
+jimage-rs = "0.0.5"
+tree-sitter = "0.27"
+tree-sitter-java = "0.23"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -26,9 +26,11 @@ public class Dog extends Animal {
 }
 ```
 
-It contains everything that code outside the package can use, with its Javadoc, in declaration order. Private and package-private code is never shown.
+It contains everything that code outside the package can use, with its Javadoc, in declaration order. Private and package-private code is not shown. The one exception is a non-public type that a public member uses, such as a return type. Callers can tell that it exists, so its name and parent types are listed.
 
 The files are generated, so change the source instead of editing them, and commit both together.
+
+The [example project](example/src/main/java/com/example) shows more of what can appear in a file.
 
 ## Commands
 
@@ -39,6 +41,8 @@ interlock-java emit src/main/java --classpath "$CP"
 ```
 
 Write the `.ilock` files into the source folder. The classpath is the same one used to compile the code.
+
+A JDK is needed. It is taken from `JAVA_HOME`, or else from the `java` on the `PATH`.
 
 ### `diff`
 

@@ -1,0 +1,70 @@
+/** The animals that a shelter can look after. */
+package com.example.pets;
+
+/** Any animal. */
+public abstract class Animal {
+  /** The most years any animal is expected to live. */
+  public static final int MAX_AGE = 200;
+
+  /** For subclasses. */
+  protected Animal(String name);
+
+  /** Returns the sound this animal makes, never null. */
+  public abstract String sound();
+
+  /** Called once a year. */
+  protected void grow();
+
+  /** Returns the current name, never null. */
+  public String name();
+
+  /**
+   * Changes the name.
+   *
+   * @return this, so that calls can be chained
+   */
+  public Animal rename(String name);
+}
+
+/** A dog. */
+public final class Dog extends Animal {
+  public Dog(String name, Size size);
+
+  public Size size();
+
+  public String sound();
+
+  /** @deprecated Use {@link #sound()} instead. */
+  @Deprecated(since = "2")
+  public String bark();
+}
+
+/** What an animal eats. */
+public sealed interface Food permits Food.Kibble, Food.Bone {
+  /** Returns the energy in kcal. */
+  int energy();
+
+  default boolean isTreat();
+
+  record Kibble(int grams) implements Food {
+    /** Creates a portion. Throws if {@code grams} is negative. */
+    public Kibble(int grams);
+
+    public int energy();
+  }
+
+  record Bone(Size size) implements Food {
+    public int energy();
+  }
+}
+
+public enum Size {
+  /** Up to 10 kg. */
+  SMALL,
+
+  /** Everything else. */
+  LARGE;
+
+  /** Returns the weight in kg that this size goes up to. */
+  public int maxWeight();
+}
