@@ -157,6 +157,18 @@ pub enum MemberKind {
     Constructor,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Annotation {
+    /// What it is inside of, such as `parameters`, or empty if it is on the declaration itself.
+    pub part: &'static str,
+    /// Which piece of that part it comes before.
+    pub position: usize,
+    pub name: ClassName,
+    pub short: String,
+    /// The same as `short`, but with the package of each type.
+    pub full: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Member {
     pub kind: MemberKind,
@@ -179,7 +191,7 @@ pub struct Member {
     /// A constant's value, or an annotation element's default.
     pub value: Option<String>,
     pub doc: Option<String>,
-    pub annotations: Vec<String>,
+    pub annotations: Vec<Annotation>,
     /// Read from a class file, which has no documentation or parameter names.
     pub compiled: bool,
     /// Added by the compiler, so only compiled callers can use it.
@@ -284,7 +296,7 @@ pub struct TypeModel {
     pub components: Vec<String>,
     pub members: Vec<Member>,
     pub doc: Option<String>,
-    pub annotations: Vec<String>,
+    pub annotations: Vec<Annotation>,
 }
 
 impl TypeModel {
@@ -1108,13 +1120,8 @@ impl Reader<'_, '_> {
         Ok(())
     }
 
-    fn annotations(&self, scope: &Scope, node: Node) -> Result<Vec<String>> {
-        let mut annotations: Vec<String> = self
-            .project
-            .annotations(scope, node)?
-            .iter()
-            .map(|annotation| canonical(std::slice::from_ref(annotation)))
-            .collect();
+    fn annotations(&self, scope: &Scope, node: Node) -> Result<Vec<Annotation>> {
+        let mut annotations = inner_annotations("", &self.project.annotations(scope, node)?);
         // Annotations can also be inside a type, such as `List<@Nullable String>`.
         let mut parts = vec![(
             "type parameters",
@@ -1139,7 +1146,6 @@ impl Reader<'_, '_> {
         for (part, pieces) in parts {
             annotations.extend(inner_annotations(part, &pieces));
         }
-        annotations.sort();
         Ok(annotations)
     }
 
@@ -1253,14 +1259,12 @@ impl Reader<'_, '_> {
 }
 
 /// The annotations within a type or a list of them, each with its position.
-fn inner_annotations(part: &str, pieces: &[Piece]) -> Vec<String> {
+fn inner_annotations(part: &'static str, pieces: &[Piece]) -> Vec<Annotation> {
     let mut position = 0;
     let mut out = Vec::new();
     for piece in pieces {
         match piece {
-            Piece::Annotation(pieces) => {
-                out.push(format!("{part} {position}: {}", canonical(pieces)));
-            }
+            Piece::Annotation(pieces) => out.extend(Annotation::new(part, position, pieces)),
             Piece::Class(_) | Piece::Var(..) => position += 1,
             Piece::Text(text) if !text.trim().is_empty() => position += 1,
             Piece::Text(_) => {}
@@ -1269,15 +1273,35 @@ fn inner_annotations(part: &str, pieces: &[Piece]) -> Vec<String> {
     out
 }
 
+impl Annotation {
+    fn new(part: &'static str, position: usize, pieces: &[Piece]) -> Option<Self> {
+        let name = pieces.iter().find_map(|piece| match piece {
+            Piece::Class(name) => Some(name.clone()),
+            _ => None,
+        })?;
+        Some(Self {
+            part,
+            position,
+            name,
+            short: canonical(pieces),
+            full: write_pieces(pieces, &ClassName::full),
+        })
+    }
+}
+
 /// Text that is the same however the types in it were imported.
 fn canonical(pieces: &[Piece]) -> String {
+    write_pieces(pieces, &|name| name.path.join("."))
+}
+
+fn write_pieces(pieces: &[Piece], class: &dyn Fn(&ClassName) -> String) -> String {
     pieces
         .iter()
         .map(|piece| match piece {
             Piece::Text(text) => text.clone(),
             Piece::Var(name, _) => name.clone(),
-            Piece::Class(name) => name.path.join("."),
-            Piece::Annotation(pieces) => canonical(pieces),
+            Piece::Class(name) => class(name),
+            Piece::Annotation(pieces) => write_pieces(pieces, class),
         })
         .collect()
 }

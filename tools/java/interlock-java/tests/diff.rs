@@ -408,6 +408,10 @@ fn annotation_types() {
         ["risk risk is no longer available at run time"]
     );
     assert_eq!(
+        change("", "@Retention(RetentionPolicy.SOURCE)"),
+        ["risk ok is no longer kept in class files"]
+    );
+    assert_eq!(
         change("@Inherited", ""),
         ["risk risk is no longer inherited"]
     );
@@ -431,15 +435,31 @@ fn annotations_inside_types() {
     };
     let change = |old: &str, new: &str| lines(&file(old, ""), &file(new, ""));
     let plain = "public java.util.Map<String, String> f(String[] a);";
-    for annotated in [
-        "public java.util.Map<@N String, String> f(String[] a);",
-        "public java.util.Map<String, @N String> f(String[] a);",
-        "public java.util.Map<String, String> f(String @N [] a);",
-        "public java.util.Map<String, String> f(@N String[] a);",
+    for (annotated, place) in [
+        (
+            "public java.util.Map<@N String, String> f(String[] a);",
+            "type",
+        ),
+        (
+            "public java.util.Map<String, @N String> f(String[] a);",
+            "type",
+        ),
+        (
+            "public java.util.Map<String, String> f(String @N [] a);",
+            "parameters",
+        ),
+        (
+            "public java.util.Map<String, String> f(@N String[] a);",
+            "parameters",
+        ),
     ] {
         assert_eq!(
             change(plain, annotated),
-            ["ok ok f(String[]): annotations changed"]
+            [format!("risk risk f(String[]): added @N in the {place}")]
+        );
+        assert_eq!(
+            change(annotated, plain),
+            [format!("risk risk f(String[]): removed @N in the {place}")]
         );
         assert_eq!(change(annotated, annotated), [""; 0]);
     }
@@ -448,6 +468,49 @@ fn annotations_inside_types() {
             "public java.util.Map<@N String, String> f();",
             "public java.util.Map<String, @N String> f();"
         ),
-        ["ok ok f(): annotations changed"]
+        ["risk risk f(): moved @N in the type"]
+    );
+}
+
+#[test]
+fn annotations() {
+    let change = |old: &str, new: &str| {
+        let file = |annotations: &str| {
+            format!(
+                "public @interface N {{ String value() default \"\"; }}
+                 public @interface Deprecated {{}}
+                 public final class A {{ {annotations} public void f(); }}"
+            )
+        };
+        lines(&file(old), &file(new))
+    };
+    assert_eq!(change("", "@N"), ["risk risk f(): added @N"]);
+    assert_eq!(change("@N", ""), ["risk risk f(): removed @N"]);
+    assert_eq!(
+        change("@N(\"a\")", "@N(\"b\")"),
+        ["risk risk f(): changed @N(\"a\") to @N(\"b\")"]
+    );
+    // Only Java's own annotation has a rule.
+    assert_eq!(
+        change("", "@Deprecated"),
+        ["risk risk f(): added @Deprecated"]
+    );
+    assert_eq!(
+        change("@Deprecated", "@java.lang.Deprecated"),
+        [
+            "ok ok f(): now deprecated",
+            "risk risk f(): removed @Deprecated"
+        ]
+    );
+    assert_eq!(
+        change("", "@SafeVarargs"),
+        ["ok ok f(): added @SafeVarargs"]
+    );
+    assert_eq!(
+        lines(
+            "@FunctionalInterface public interface I { void f(); }",
+            "public interface I { void f(); }"
+        ),
+        ["ok ok removed @FunctionalInterface"]
     );
 }

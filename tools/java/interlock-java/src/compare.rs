@@ -5,7 +5,7 @@ use std::{collections::HashSet, fmt};
 use anyhow::Result;
 
 use crate::{
-    model::{Api, Member, MemberKind, Ty, TypeModel, list},
+    model::{Annotation, Api, Member, MemberKind, Ty, TypeModel, list},
     project::{Access, ClassName, Kind},
 };
 
@@ -621,16 +621,10 @@ impl Comparison<'_, '_> {
         Ok(())
     }
 
-    /// `prefix` says what has the annotations.
-    fn compare_annotations(&mut self, prefix: &str, before: &[String], after: &[String]) {
-        let find = |annotations: &[String], name: &str| {
-            let is_named = |a: &&String| a.split('(').next().is_some_and(|n| n.trim() == name);
-            annotations.iter().find(is_named).cloned()
-        };
-        // What these say about an annotation type decides how it can be used.
-        let is_annotation = prefix.is_empty() && self.before.kind == Kind::Annotation;
-        let mut known = vec!["@Deprecated"];
-        match (find(before, "@Deprecated"), find(after, "@Deprecated")) {
+    /// `prefix` says what has the annotations. What most annotations mean is up to the tools that
+    /// read them, so only Java's own have rules.
+    fn compare_annotations(&mut self, prefix: &str, before: &[Annotation], after: &[Annotation]) {
+        match (find(before, DEPRECATED), find(after, DEPRECATED)) {
             (None, Some(_)) => self.change(format!("{prefix}now deprecated"), Fine, Fine),
             (Some(_), None) => self.change(format!("{prefix}no longer deprecated"), Fine, Fine),
             (old, new) if old != new => {
@@ -638,51 +632,84 @@ impl Comparison<'_, '_> {
             }
             _ => {}
         }
-        if is_annotation {
-            known.extend(["@Target", "@Retention", "@Inherited", "@Repeatable"]);
-            let targets = |annotations| find(annotations, "@Target").map(|a| targets(&a));
-            let (old, new) = (targets(before), targets(after));
-            if old != new {
-                let narrower = !accepts_targets(old.as_deref(), new.as_deref());
-                let grade = if narrower { Break } else { Fine };
-                let what = if narrower {
-                    "can be used in fewer places"
+        if prefix.is_empty() {
+            self.compare_meta_annotations(before, after);
+        }
+
+        let without = |annotations: &[Annotation], others: &[Annotation]| -> Vec<Annotation> {
+            let is_changed = |a: &&Annotation| !has_own_rule(&a.name) && !others.contains(a);
+            annotations.iter().filter(is_changed).cloned().collect()
+        };
+        let removed = without(before, after);
+        let mut added = without(after, before);
+        let mut changes = Vec::new();
+        for old in removed {
+            // Prefer the same place, in case there are several.
+            let is_same =
+                |new: &&Annotation| new.part == old.part && new.name.path == old.name.path;
+            let new = added
+                .iter()
+                .filter(is_same)
+                .min_by_key(|new| (new.position != old.position, new.full != old.full))
+                .cloned();
+            let place = place(&old);
+            let what = if let Some(new) = &new {
+                added.retain(|a| a != new);
+                if new.full == old.full {
+                    format!("moved {}{place}", old.short)
+                } else if new.short == old.short {
+                    format!("changed {} to {}{place}", old.full, new.full)
                 } else {
-                    "can be used in more places"
-                };
-                self.change(what, grade, Fine);
-            }
-            let runtime = |annotations| {
-                find(annotations, "@Retention").is_some_and(|a| a.contains("RUNTIME"))
-            };
-            match (runtime(before), runtime(after)) {
-                (true, false) => self.change("is no longer available at run time", Risk, Risk),
-                (false, true) => self.change("is now available at run time", Fine, Fine),
-                _ => {}
-            }
-            match (find(before, "@Inherited"), find(after, "@Inherited")) {
-                (Some(_), None) => self.change("is no longer inherited", Risk, Risk),
-                (None, Some(_)) => self.change("is now inherited", Risk, Risk),
-                _ => {}
-            }
-            match (find(before, "@Repeatable"), find(after, "@Repeatable")) {
-                (Some(_), None) => self.change("can no longer be repeated", Break, Fine),
-                (None, Some(_)) => self.change("can now be repeated", Fine, Fine),
-                (old, new) if old != new => {
-                    self.change("is repeated in a different container", Risk, Risk);
+                    format!("changed {} to {}{place}", old.short, new.short)
                 }
-                _ => {}
+            } else {
+                format!("removed {}{place}", old.short)
+            };
+            changes.push((what, new.unwrap_or(old).name));
+        }
+        for new in added {
+            changes.push((format!("added {}{}", new.short, place(&new)), new.name));
+        }
+        let mut seen = HashSet::new();
+        for (what, name) in changes {
+            if seen.insert(what.clone()) {
+                let harmless = HARMLESS.iter().any(|harmless| name.is(harmless));
+                let grade = if harmless { Fine } else { Risk };
+                self.change(format!("{prefix}{what}"), grade, grade);
             }
         }
-        let others = |annotations: &[String]| -> Vec<String> {
-            let is_other = |a: &&String| {
-                let name = a.split('(').next().unwrap_or_default().trim();
-                !known.contains(&name)
-            };
-            annotations.iter().filter(is_other).cloned().collect()
-        };
-        if others(before) != others(after) {
-            self.change(format!("{prefix}annotations changed"), Fine, Fine);
+    }
+
+    /// What these say about an annotation type decides how it can be used.
+    fn compare_meta_annotations(&mut self, before: &[Annotation], after: &[Annotation]) {
+        let targets = |annotations| find(annotations, TARGET).map(targets);
+        let (old, new) = (targets(before), targets(after));
+        if old != new {
+            if accepts_targets(old.as_deref(), new.as_deref()) {
+                self.change("can be used in more places", Fine, Fine);
+            } else {
+                self.change("can be used in fewer places", Break, Fine);
+            }
+        }
+        match (retention(before), retention(after)) {
+            (2, 0 | 1) => self.change("is no longer available at run time", Risk, Risk),
+            (0 | 1, 2) => self.change("is now available at run time", Fine, Fine),
+            (1, 0) => self.change("is no longer kept in class files", Risk, Fine),
+            (0, 1) => self.change("is now kept in class files", Fine, Fine),
+            _ => {}
+        }
+        match (find(before, INHERITED), find(after, INHERITED)) {
+            (Some(_), None) => self.change("is no longer inherited", Risk, Risk),
+            (None, Some(_)) => self.change("is now inherited", Risk, Risk),
+            _ => {}
+        }
+        match (find(before, REPEATABLE), find(after, REPEATABLE)) {
+            (Some(_), None) => self.change("can no longer be repeated", Break, Fine),
+            (None, Some(_)) => self.change("can now be repeated", Fine, Fine),
+            (old, new) if old != new => {
+                self.change("is repeated in a different container", Risk, Risk);
+            }
+            _ => {}
         }
     }
 
@@ -852,6 +879,48 @@ fn checked(api: &Api, throws: &[Ty]) -> Result<Vec<Ty>> {
 /// Exceptions that can be caught even when nothing throws them.
 fn is_general(ty: &Ty) -> bool {
     matches!(ty, Ty::Class(name, _) if name.is("java.lang.Exception") || name.is("java.lang.Throwable"))
+}
+
+const DEPRECATED: &str = "java.lang.Deprecated";
+const TARGET: &str = "java.lang.annotation.Target";
+const RETENTION: &str = "java.lang.annotation.Retention";
+const INHERITED: &str = "java.lang.annotation.Inherited";
+const REPEATABLE: &str = "java.lang.annotation.Repeatable";
+
+/// Annotations that callers don't notice. Whether an interface can still be written as a lambda is
+/// checked without `@FunctionalInterface`.
+const HARMLESS: [&str; 3] = [
+    "java.lang.FunctionalInterface",
+    "java.lang.SafeVarargs",
+    "java.lang.annotation.Documented",
+];
+
+fn has_own_rule(name: &ClassName) -> bool {
+    [DEPRECATED, TARGET, RETENTION, INHERITED, REPEATABLE]
+        .iter()
+        .any(|known| name.is(known))
+}
+
+fn find<'a>(annotations: &'a [Annotation], name: &str) -> Option<&'a str> {
+    let annotation = annotations.iter().find(|a| a.name.is(name))?;
+    Some(&annotation.full)
+}
+
+/// Where an annotation is, unless it is on the declaration itself.
+fn place(annotation: &Annotation) -> String {
+    match annotation.part {
+        "" => String::new(),
+        part => format!(" in the {part}"),
+    }
+}
+
+/// How long an annotation is kept: 0 in the source, 1 in class files, 2 at run time.
+fn retention(annotations: &[Annotation]) -> u8 {
+    match find(annotations, RETENTION) {
+        Some(retention) if retention.contains("RUNTIME") => 2,
+        Some(retention) if retention.contains("SOURCE") => 0,
+        _ => 1,
+    }
 }
 
 /// The places in a `@Target` annotation, such as `METHOD`.

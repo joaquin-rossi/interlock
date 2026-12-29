@@ -49,8 +49,18 @@ impl ClassName {
         format!("{}/{}", self.package.replace('.', "/"), self.path.join("$"))
     }
 
+    /// The name with its package, as Java code writes it.
+    pub fn full(&self) -> String {
+        let path = self.path.join(".");
+        if self.package.is_empty() {
+            path
+        } else {
+            format!("{}.{path}", self.package)
+        }
+    }
+
     pub fn is(&self, name: &str) -> bool {
-        format!("{}.{}", self.package, self.path.join(".")) == name
+        self.full() == name
     }
 }
 

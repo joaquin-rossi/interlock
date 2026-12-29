@@ -61,6 +61,8 @@ The grades are:
 - `risk`: can affect some callers.
 - `break`: breaks normal use.
 
+Adding, removing or changing an annotation is a `risk`, because its meaning is up to the tools that read it. Java's own annotations, such as `@Deprecated` and `@Target`, are graded by what they do.
+
 Javadoc changes are listed without a grade, for a person to review.
 
 The exit code is 1 if anything is graded `break`.
