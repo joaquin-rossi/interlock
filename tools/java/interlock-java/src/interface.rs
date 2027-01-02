@@ -506,11 +506,139 @@ impl<'a> Interface<'a> {
                     .into_iter()
                     .map(|(_, item)| item),
             );
+            items.extend(self.serialization_items(id, node)?);
         }
         if let Some(access) = implicit {
             items.push(self.implicit_constructor(id, access));
         }
         Ok(items)
+    }
+
+    /// The parts of a field declaration that aren't visible, but that decide whether data written
+    /// by one version of a class can be read by another.
+    fn serialization_items(&self, id: TypeId, node: Node) -> Result<Vec<Item>> {
+        let project = self.project;
+        let mut out = Vec::new();
+        let Some(fields) = self.serialized_fields(id)? else {
+            return Ok(out);
+        };
+        let mut private = |signature: Pieces| {
+            out.push(Item {
+                doc: None,
+                annotations: Vec::new(),
+                signature: [vec![text("private ")], signature].concat(),
+                body: Body::Field,
+            });
+        };
+        let is_visible = self.reaches(project.access(Some(id), node), id);
+        for declarator in declarators(node) {
+            let name = field_text_of(project, id, declarator);
+            if name == "serialVersionUID" {
+                if !is_visible && let Some(value) = project.field_value(id, node, declarator)? {
+                    let value = value.literal();
+                    private(vec![text(format!("static final long {name} = {value}"))]);
+                }
+            } else if name == "serialPersistentFields" {
+                // It lists the fields, which don't have to exist.
+                for (name, ty) in &fields {
+                    let is_visible = project.field_node(id, name).is_some_and(|(node, _)| {
+                        self.reaches(project.access(Some(id), node), id)
+                            && !modifiers(node).contains(&"static")
+                    });
+                    if !is_visible {
+                        private([ty.clone(), vec![text(format!(" {name}"))]].concat());
+                    }
+                }
+            } else if !is_visible
+                && project.field_node(id, "serialPersistentFields").is_none()
+                && let Some((_, ty)) = fields.iter().find(|(other, _)| *other == name)
+            {
+                private([ty.clone(), vec![text(format!(" {name}"))]].concat());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The fields that Java writes when it serializes a class, if the class declares a version.
+    /// Without one, almost any change makes older data unreadable.
+    fn serialized_fields(&self, id: TypeId) -> Result<Option<Vec<(String, Pieces)>>> {
+        let project = self.project;
+        let ty = &project.types[id];
+        if ty.kind != Kind::Class {
+            return Ok(None);
+        }
+        let Some((node, declarator)) = project.field_node(id, "serialVersionUID") else {
+            return Ok(None);
+        };
+        if !modifiers(node).contains(&"static")
+            || project.field_value(id, node, declarator)?.is_none()
+            || !project.is_subtype(&ty.name, "java.io.Serializable")?
+        {
+            return Ok(None);
+        }
+        if project.is_subtype(&ty.name, "java.io.Externalizable")? || self.is_replaced(id)? {
+            return Ok(Some(Vec::new()));
+        }
+        let scope = project.body_scope(id);
+        let mut out = Vec::new();
+        if let Some((_, declarator)) = project.field_node(id, "serialPersistentFields") {
+            for field in find_all(declarator, "object_creation_expression") {
+                let arguments = field.child_by_field_name("arguments").map(children);
+                let arguments = arguments.unwrap_or_default();
+                let mut arguments = arguments.iter().filter(|n| n.is_named());
+                let (Some(name), Some(ty)) = (arguments.next(), arguments.next()) else {
+                    continue;
+                };
+                let ty = if ty.kind() == "class_literal" {
+                    let mut ty = project.annotation_value(&scope, *ty)?;
+                    ty.pop();
+                    ty
+                } else if let Some(primitive) = primitive_type(project.source_text(&scope, *ty)) {
+                    vec![text(primitive)]
+                } else {
+                    continue;
+                };
+                if let [Piece::Text(name)] = &project.annotation_value(&scope, *name)?[..] {
+                    out.push((name.trim_matches('"').to_owned(), ty));
+                }
+            }
+            return Ok(Some(out));
+        }
+        for node in members(ty.node) {
+            let modifiers = modifiers(node);
+            if modifiers.contains(&"static") || modifiers.contains(&"transient") {
+                continue;
+            }
+            for declarator in declarators(node) {
+                let kind = node.child_by_field_name("type");
+                let kind = kind.context("a field without a type")?;
+                let mut kind = project.resolve_type(&scope, kind)?;
+                kind.extend(project.dimensions(&scope, declarator)?);
+                kind.retain(|piece| !matches!(piece, Piece::Annotation(_)));
+                out.push((field_text_of(project, id, declarator), kind));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether another object is written instead, so the fields of this one don't matter.
+    fn is_replaced(&self, id: TypeId) -> Result<bool> {
+        let project = self.project;
+        let mut next = Some(id);
+        while let Some(parent) = next {
+            let replaces = members(project.types[parent].node).into_iter().any(|node| {
+                node.kind() == "method_declaration"
+                    && field_text_of(project, parent, node) == "writeReplace"
+                    && (parent == id || project.access(Some(parent), node) != Access::Private)
+            });
+            if replaces {
+                return Ok(true);
+            }
+            let supers = project.supers(parent)?;
+            let class = supers.class.as_ref().and_then(|ty| class_of(ty));
+            next = class.and_then(|name| project.find(&name));
+        }
+        Ok(false)
     }
 
     fn implicit_constructor(&self, id: TypeId, access: Access) -> Item {
@@ -562,6 +690,7 @@ impl<'a> Interface<'a> {
             "field_declaration" | "constant_declaration" => {
                 let implicit = self.is_interface(owner);
                 let mut prefix = String::new();
+                let serialized = self.serialized_fields(target)?;
                 if !in_interface {
                     prefix.push_str(access);
                     for modifier in ["static", "final"] {
@@ -579,6 +708,13 @@ impl<'a> Interface<'a> {
                 for declarator in declarators(node) {
                     let name = field_text_of(project, owner, declarator);
                     let mut signature = vec![text(prefix.clone())];
+                    if !implicit
+                        && !modifiers.contains(&"static")
+                        && let Some(serialized) = &serialized
+                        && !(owner == target && serialized.iter().any(|(other, _)| *other == name))
+                    {
+                        signature.push(text("transient "));
+                    }
                     signature.extend(kind.clone());
                     signature.extend(project.dimensions(&scope, declarator)?);
                     signature.push(text(format!(" {name}")));
@@ -752,7 +888,8 @@ impl<'a> Interface<'a> {
         Ok(out)
     }
 
-    fn parameter_types(
+    /// Each parameter's type, name and annotations.
+    pub fn parameter_types(
         &self,
         scope: &Scope,
         node: Node,
@@ -779,6 +916,16 @@ impl<'a> Interface<'a> {
                 "spread_parameter" => {
                     let kind = children(parameter).into_iter().find(|n| is_type(*n));
                     let mut kind = project.resolve_type(scope, kind.context("no type")?)?;
+                    let mut dots = Vec::new();
+                    for part in children(parameter) {
+                        if part.kind().ends_with("annotation") {
+                            dots.extend(project.annotation(scope, part)?);
+                        }
+                    }
+                    if !dots.is_empty() {
+                        kind.push(text(" "));
+                        kind.extend(dots);
+                    }
                     kind.push(text("..."));
                     let declarator = child(parameter, "variable_declarator").context("no name")?;
                     let name = declarator.child_by_field_name("name").context("no name")?;
@@ -1004,6 +1151,29 @@ fn parent_clauses(kind: Kind, class: Option<Pieces>, interfaces: Vec<Pieces>) ->
         out.extend(join(interfaces));
     }
     out
+}
+
+fn find_all<'t>(node: Node<'t>, kind: &str) -> Vec<Node<'t>> {
+    if node.kind() == kind {
+        return vec![node];
+    }
+    let children = children(node).into_iter();
+    children.flat_map(|n| find_all(n, kind)).collect()
+}
+
+/// The type that `Integer.TYPE` and others like it stand for.
+fn primitive_type(expression: &str) -> Option<&'static str> {
+    Some(match expression.strip_suffix(".TYPE")? {
+        "Boolean" => "boolean",
+        "Byte" => "byte",
+        "Character" => "char",
+        "Double" => "double",
+        "Float" => "float",
+        "Integer" => "int",
+        "Long" => "long",
+        "Short" => "short",
+        _ => return None,
+    })
 }
 
 fn is_native(modifiers: &[&str]) -> bool {

@@ -36,7 +36,7 @@ fn example_is_up_to_date() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../example/src/main/java");
     let output = emit(&source, &[], &java_home().unwrap()).unwrap();
     assert_eq!(output.warnings, [""; 0]);
-    assert_eq!(output.files.len(), 2);
+    assert_eq!(output.files.len(), 3);
     for (path, text) in output.files {
         assert_eq!(fs::read_to_string(source.join(path)).unwrap(), text);
     }
@@ -364,4 +364,162 @@ fn nested_types_can_extend_the_hidden_type_that_contains_them() {
     assert_eq!(text.matches("class N ").count(), 1, "{text}");
     assert_eq!(text.matches("class M ").count(), 1, "{text}");
     assert_eq!(text.matches("class O ").count(), 1, "{text}");
+}
+
+#[test]
+fn a_module_lists_what_other_modules_can_see() {
+    let output = run(&[
+        (
+            "module-info.java",
+            "import api.Service;
+             /** The module. */
+             @Deprecated
+             open module m {
+               requires java.logging;
+               requires static transitive java.sql;
+               exports api;
+               exports friend to a.b, c;
+               provides Service with hidden.Impl;
+               provides hidden.Internal with hidden.Impl;
+               uses java.util.spi.ToolProvider;
+             }",
+        ),
+        (
+            "api/Service.java",
+            "package api; public interface Service {}",
+        ),
+        (
+            "hidden/Impl.java",
+            "package hidden; public class Impl implements api.Service, Internal {}",
+        ),
+        (
+            "hidden/Internal.java",
+            "package hidden; public interface Internal {}",
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        output.files[Path::new("module-info.java.ilock")],
+        "/** The module. */
+@Deprecated
+open module m {
+  requires static transitive java.sql;
+  exports api;
+  exports friend to a.b, c;
+  provides api.Service;
+  uses java.util.spi.ToolProvider;
+}
+"
+    );
+}
+
+#[test]
+fn packages_can_have_annotations() {
+    let output = run(&[
+        ("n/Marked.java", "package n; public @interface Marked {}"),
+        (
+            "p/package-info.java",
+            "/** Doc. */ @Marked @Deprecated package p; import n.Marked;",
+        ),
+        ("p/A.java", "package p; public interface A {}"),
+    ])
+    .unwrap();
+    assert_eq!(
+        output.files[Path::new("p.java.ilock")],
+        "/** Doc. */
+@Marked
+@Deprecated
+package p;
+
+import n.Marked;
+
+public interface A {}
+"
+    );
+}
+
+#[test]
+fn annotations_can_follow_type_parameters() {
+    let text = package(&[
+        "public @interface N {}",
+        "public interface A { <T> @N T f(); }",
+    ]);
+    assert!(text.contains("  @N\n  <T> T f();"), "{text}");
+}
+
+#[test]
+fn fields_that_are_serialized_are_listed() {
+    let class = |parents: &str, body: &str| {
+        let text = package(&[&format!(
+            "import java.io.*; import java.util.*;
+             public final class A {parents} {{ private A() {{}} {body} }}
+             class Hidden {{}}"
+        )]);
+        let lines = text.lines().map(str::trim);
+        let lines = lines.filter(|line| line.contains(" A ") || line.ends_with(';'));
+        lines
+            .skip(1)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let version = "private static final long serialVersionUID = 42;";
+    let fields = "
+        /** Not for callers. */ @Deprecated private final List<String> names = null;
+        int size, more[];
+        private transient int cache;
+        private static int count;
+        public int seen;
+        public transient int unseen;";
+    let serializable = "implements Serializable";
+    assert_eq!(
+        class(serializable, &format!("{version} {fields}")),
+        "import java.io.Serializable;
+import java.util.List;
+public final class A implements Serializable {
+private static final long serialVersionUID = 42L;
+private List<String> names;
+private int size;
+private int[] more;
+public int seen;
+public transient int unseen;"
+    );
+    let plain = "public int seen;\npublic int unseen;";
+    // Java works out a version from the rest of the class, so there is nothing to keep.
+    let text = class(serializable, fields);
+    assert!(
+        text.ends_with(&format!("Serializable {{\n{plain}")),
+        "{text}"
+    );
+    let text = class("", &format!("{version} {fields}"));
+    assert!(text.ends_with(&format!("class A {{\n{plain}")), "{text}");
+
+    // Something else is written instead.
+    let replaced = "private Object writeReplace() { return null; } private int a;";
+    let text = class(serializable, &format!("{version} {replaced}"));
+    assert!(text.ends_with("serialVersionUID = 42L;"), "{text}");
+    // These don't have to exist.
+    let chosen = "private int a;
+        private static final ObjectStreamField[] serialPersistentFields = {
+          new ObjectStreamField(\"b\", String.class), new ObjectStreamField(\"c\", int[].class),
+          new ObjectStreamField(\"d\", Integer.TYPE),
+        };";
+    let text = class(serializable, &format!("{version} {chosen}"));
+    assert!(
+        text.ends_with("42L;\nprivate String b;\nprivate int[] c;\nprivate int d;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn annotations_before_the_dots_are_kept() {
+    let text = package(&[
+        "public @interface N {}",
+        "public interface A { void f(int i, @N String @N ... s); void g(int @N @Deprecated... s); }",
+    ]);
+    assert!(
+        text.contains("void f(int i, @N String @N ... s);"),
+        "{text}"
+    );
+    assert!(text.contains("void g(int @N @Deprecated ... s);"), "{text}");
 }

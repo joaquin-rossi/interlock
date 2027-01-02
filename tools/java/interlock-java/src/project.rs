@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -154,13 +154,48 @@ pub struct Scope {
     pub method_vars: Vec<String>,
 }
 
+/// What can come before the name of a package or a module.
+#[derive(Debug, Default)]
+pub struct Header {
+    pub doc: Option<String>,
+    pub annotations: Vec<Piece>,
+}
+
+/// The parts of a module's declaration that matter to other modules.
+pub struct ModuleDeclaration {
+    pub name: String,
+    pub is_open: bool,
+    pub header: Header,
+    pub directives: Vec<Directive>,
+}
+
+pub enum Directive {
+    /// `requires transitive`, which is `static` if the module can be missing at run time.
+    Requires {
+        module: String,
+        optional: bool,
+    },
+    /// Without any modules, it is for all of them.
+    Exports {
+        package: String,
+        to: Vec<String>,
+    },
+    Opens {
+        package: String,
+        to: Vec<String>,
+    },
+    Provides(String),
+    Uses(String),
+}
+
 pub struct Project<'a> {
     pub generated: bool,
     units: Vec<Unit<'a>>,
     pub types: Vec<Type<'a>>,
     by_name: HashMap<ClassName, TypeId>,
-    /// The doc comment of each package that has a `package-info.java`.
-    pub package_docs: HashMap<String, String>,
+    /// The declaration of each package that has a `package-info.java`.
+    package_nodes: BTreeMap<String, (usize, Node<'a>)>,
+    module_nodes: Vec<(usize, Node<'a>)>,
     /// The modules declared in the sources.
     modules: HashMap<String, Module>,
     pub library: &'a Library,
@@ -192,6 +227,12 @@ pub fn read_sources(
             let Some(error) = find_error(tree.root_node()) else {
                 break tree;
             };
+            // The grammar wants the annotations of `String @A ... names` after the dots.
+            if let Some((start, dots)) = annotated_dots(&text, error.byte_range()) {
+                let annotation = format!("...{}", &text[start..dots]);
+                text.replace_range(start..dots + 3, &annotation);
+                continue;
+            }
             // The grammar doesn't know these imports, so they are read here and blanked out.
             let row = error.start_position().row;
             let Some((range, module)) = module_import(&text, row) else {
@@ -208,6 +249,18 @@ pub fn read_sources(
         });
     }
     Ok(sources)
+}
+
+/// Finds `@A ...` and where its dots are.
+fn annotated_dots(text: &str, range: Range<usize>) -> Option<(usize, usize)> {
+    let found = text[range.clone()].match_indices("...");
+    found.into_iter().find_map(|(dots, _)| {
+        let dots = range.start + dots;
+        let before = text[..dots].trim_end();
+        let name = before.trim_end_matches(|c: char| c.is_alphanumeric() || "_$.".contains(c));
+        let start = name.strip_suffix('@')?.len();
+        (name.len() < before.len()).then_some((start, dots))
+    })
 }
 
 /// Finds `import module a.b;` in a line.
@@ -261,6 +314,16 @@ fn find_error(node: Node) -> Option<Node> {
     children(node).into_iter().find_map(find_error)
 }
 
+/// Outside any type.
+fn file_scope(unit: usize) -> Scope {
+    Scope {
+        unit,
+        ty: None,
+        header: false,
+        method_vars: Vec::new(),
+    }
+}
+
 fn position(path: &Path, node: Node) -> String {
     format!("{}:{}", path.display(), node.start_position().row + 1)
 }
@@ -299,7 +362,8 @@ impl<'a> Project<'a> {
             units: Vec::new(),
             types: Vec::new(),
             by_name: HashMap::new(),
-            package_docs: HashMap::new(),
+            package_nodes: BTreeMap::new(),
+            module_nodes: Vec::new(),
             modules: HashMap::new(),
             library,
             supers: RefCell::default(),
@@ -337,6 +401,102 @@ impl<'a> Project<'a> {
             queue.extend(module.transitive.iter().cloned());
         }
         Ok(packages)
+    }
+
+    /// The Javadoc and annotations of each package.
+    pub fn packages(&self) -> Result<BTreeMap<String, Header>> {
+        let headers = self.package_nodes.iter();
+        headers
+            .map(|(name, (unit, node))| Ok((name.clone(), self.header(*unit, *node)?)))
+            .collect()
+    }
+
+    fn header(&self, unit: usize, node: Node) -> Result<Header> {
+        Ok(Header {
+            doc: doc_comment(node, &self.units[unit].source.text),
+            annotations: self.annotations(&file_scope(unit), node)?,
+        })
+    }
+
+    /// The modules, with the file that declares each.
+    pub fn module_declarations(&self) -> Result<Vec<(&'a Path, ModuleDeclaration)>> {
+        let modules = self.module_nodes.iter();
+        modules
+            .map(|(unit, node)| {
+                let path = self.units[*unit].source.path.as_path();
+                Ok((path, self.module_declaration(*unit, *node)?))
+            })
+            .collect()
+    }
+
+    fn module_declaration(&self, unit: usize, node: Node) -> Result<ModuleDeclaration> {
+        let source = &self.units[unit].source.text;
+        let names = |node: Node, field: &str| -> Vec<String> {
+            let mut cursor = node.walk();
+            let names = node.children_by_field_name(field, &mut cursor);
+            names.map(|n| dotted(n, source)).collect::<Vec<_>>()
+        };
+        let name = |node: Node, field: &str| names(node, field).pop().unwrap_or_default();
+        let nodes = node.child_by_field_name("body").map(children);
+        let nodes: Vec<Node> = nodes
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.is_named() && !is_comment(*n))
+            // The grammar can put each inside a `module_directive`.
+            .map(|n| {
+                n.named_child(0)
+                    .filter(|_| n.kind() == "module_directive")
+                    .unwrap_or(n)
+            })
+            .collect();
+        let exported: HashSet<String> = nodes
+            .iter()
+            .filter(|n| n.kind() == "exports_module_directive")
+            .map(|n| name(*n, "package"))
+            .collect();
+        let service = |node: Node, field: &str| -> Result<Option<String>> {
+            if self.generated {
+                return Ok(Some(name(node, field)));
+            }
+            let node = node.child_by_field_name(field).context("a bad directive")?;
+            let Piece::Class(class) = self.resolve_name(&file_scope(unit), node)? else {
+                bail!("a bad service");
+            };
+            // Other modules can't use or implement one that they can't see.
+            let is_hidden = self.find(&class).is_some() && !exported.contains(&class.package)
+                || !self.is_nameable(&class)?;
+            Ok((!is_hidden).then(|| class.full()))
+        };
+        let mut directives = Vec::new();
+        for node in nodes {
+            directives.extend(match node.kind() {
+                "requires_module_directive" => {
+                    let modifiers = names(node, "modifiers");
+                    let has = |modifier: &str| modifiers.iter().any(|m| m == modifier);
+                    has("transitive").then(|| Directive::Requires {
+                        module: name(node, "module"),
+                        optional: has("static"),
+                    })
+                }
+                "exports_module_directive" => Some(Directive::Exports {
+                    package: name(node, "package"),
+                    to: names(node, "modules"),
+                }),
+                "opens_module_directive" => Some(Directive::Opens {
+                    package: name(node, "package"),
+                    to: names(node, "modules"),
+                }),
+                "provides_module_directive" => service(node, "provided")?.map(Directive::Provides),
+                "uses_module_directive" => service(node, "type")?.map(Directive::Uses),
+                _ => None,
+            });
+        }
+        Ok(ModuleDeclaration {
+            name: name(node, "name"),
+            is_open: child(node, "open").is_some(),
+            header: self.header(unit, node)?,
+            directives,
+        })
     }
 
     fn add_module(&mut self, node: Node, source: &str) {
@@ -384,13 +544,18 @@ impl<'a> Project<'a> {
                     .map(|n| dotted(n, &source.text))
                     .unwrap_or_default()
             };
+            // With several annotations, the grammar can take `package p;` for a variable.
+            let is_package = node.kind() == "local_variable_declaration"
+                && field_text(node, "type", &source.text) == "package";
             match node.kind() {
-                "package_declaration" => {
-                    unit.package = name();
-                    if (self.generated || source.path.ends_with("package-info.java"))
-                        && let Some(doc) = doc_comment(node, &source.text)
-                    {
-                        self.package_docs.insert(unit.package.clone(), doc);
+                _ if is_package || node.kind() == "package_declaration" => {
+                    unit.package = match node.child_by_field_name("declarator") {
+                        Some(declarator) => field_text(declarator, "name", &source.text),
+                        None => name(),
+                    };
+                    if self.generated || source.path.ends_with("package-info.java") {
+                        let package = unit.package.clone();
+                        self.package_nodes.insert(package, (index, node));
                     }
                 }
                 "import_declaration" => {
@@ -411,7 +576,10 @@ impl<'a> Project<'a> {
                         }
                     }
                 }
-                "module_declaration" => self.add_module(node, &source.text),
+                "module_declaration" => {
+                    self.module_nodes.push((index, node));
+                    self.add_module(node, &source.text);
+                }
                 _ if type_kind(node).is_some() => types.push(node),
                 _ => {}
             }
@@ -527,6 +695,21 @@ impl<'a> Project<'a> {
 
     fn exists(&self, name: &ClassName) -> bool {
         self.by_name.contains_key(name) || self.library.contains(&name.binary())
+    }
+
+    /// Whether a type is, or inherits from, the one with this name.
+    pub fn is_subtype(&self, name: &ClassName, parent: &str) -> Result<bool> {
+        let mut queue = vec![name.clone()];
+        let mut seen = HashSet::new();
+        while let Some(name) = queue.pop() {
+            if name.is(parent) {
+                return Ok(true);
+            }
+            if seen.insert(name.clone()) {
+                queue.extend(self.super_names(&name)?);
+            }
+        }
+        Ok(false)
     }
 
     /// The direct supertypes of any type, without their arguments.
@@ -828,7 +1011,15 @@ impl<'a> Project<'a> {
     /// The annotations on a declaration that callers can observe.
     pub fn annotations(&self, scope: &Scope, node: Node) -> Result<Vec<Piece>> {
         let mut out = Vec::new();
-        for part in child(node, "modifiers").map(children).unwrap_or_default() {
+        let mut parts = child(node, "modifiers").map(children).unwrap_or_default();
+        // These don't have modifiers, or can have more after the type parameters.
+        if matches!(
+            node.kind(),
+            "package_declaration" | "module_declaration" | "method_declaration"
+        ) {
+            parts.extend(children(node));
+        }
+        for part in parts {
             if part.kind().ends_with("annotation") {
                 out.extend(self.annotation(scope, part)?);
             }
@@ -837,7 +1028,7 @@ impl<'a> Project<'a> {
     }
 
     /// An annotation, unless only the compiler or the package itself can see it.
-    fn annotation(&self, scope: &Scope, node: Node) -> Result<Option<Piece>> {
+    pub fn annotation(&self, scope: &Scope, node: Node) -> Result<Option<Piece>> {
         let name = node
             .child_by_field_name("name")
             .context("an annotation without a name")?;
@@ -1039,7 +1230,7 @@ impl<'a> Project<'a> {
     }
 
     /// The declaration of a field or enum constant, and its declarator.
-    fn field_node(&self, ty: TypeId, field: &str) -> Option<(Node<'a>, Node<'a>)> {
+    pub fn field_node(&self, ty: TypeId, field: &str) -> Option<(Node<'a>, Node<'a>)> {
         let text = &self.units[self.types[ty].unit].source.text;
         for member in members(self.types[ty].node) {
             if member.kind() == "enum_constant" && field_text(member, "name", text) == field {

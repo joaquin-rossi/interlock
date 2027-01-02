@@ -54,8 +54,13 @@ public class Shelter<A extends Animal> {
   }
 
   public static class NotFoundException extends Exception {
+    private static final long serialVersionUID = 1;
+
+    private final String name;
+
     NotFoundException(String name) {
       super(name);
+      this.name = name;
     }
   }
 }

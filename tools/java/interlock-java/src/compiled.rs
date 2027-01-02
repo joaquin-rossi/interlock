@@ -86,6 +86,7 @@ pub fn read(library: &Library, name: &ClassName) -> Result<Option<TypeModel>> {
         members,
         doc: None,
         annotations: Vec::new(),
+        serialized: None,
     }))
 }
 

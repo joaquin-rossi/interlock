@@ -21,7 +21,7 @@ use classes::Library;
 pub use compare::{Change, Grade, Report};
 use interface::Interface;
 use model::Api;
-use project::Project;
+use project::{Header, Project};
 
 const SUFFIX: &str = ".java.ilock";
 
@@ -45,6 +45,12 @@ pub fn emit(source: &Path, classpath: &[PathBuf], java_home: &Path) -> Result<Ou
 
     let mut warnings = Vec::new();
     let mut files = BTreeMap::new();
+    for (path, module) in project.module_declarations()? {
+        let mut path = path.strip_prefix(source)?.as_os_str().to_owned();
+        path.push(".ilock");
+        files.insert(path.into(), write::module(&module));
+    }
+    let (headers, none) = (project.packages()?, Header::default());
     for (name, items) in &packages {
         if name.is_empty() {
             warnings.push(
@@ -52,9 +58,11 @@ pub fn emit(source: &Path, classpath: &[PathBuf], java_home: &Path) -> Result<Ou
             );
             continue;
         }
-        let doc = project.package_docs.get(name).map(String::as_str);
         let path = PathBuf::from(name.replace('.', "/") + SUFFIX);
-        files.insert(path, write::package(name, doc, items));
+        files.insert(
+            path,
+            write::package(name, headers.get(name).unwrap_or(&none), items),
+        );
     }
     Ok(Output { files, warnings })
 }

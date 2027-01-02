@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     interface::{Body, Item},
-    project::{ClassName, Piece},
+    project::{ClassName, Directive, Header, ModuleDeclaration, Piece},
 };
 
 /// How each imported type is written.
@@ -16,10 +16,65 @@ struct Names<'a> {
     qualified: HashSet<(String, String)>,
 }
 
-pub fn package(name: &str, doc: Option<&str>, items: &[Item]) -> String {
+pub fn module(module: &ModuleDeclaration) -> String {
+    let names = Names {
+        package: "",
+        declared: HashSet::new(),
+        qualified: HashSet::new(),
+    };
+    let mut out = String::new();
+    write_header(&names, &module.header, &mut out);
+    let open = if module.is_open { "open " } else { "" };
+    out.push_str(&format!("{open}module {} {{\n", module.name));
+    for directive in &module.directives {
+        let to = |modules: &[String]| match modules {
+            [] => String::new(),
+            _ => format!(" to {}", modules.join(", ")),
+        };
+        let line = match directive {
+            Directive::Requires { module, optional } => {
+                let optional = if *optional { "static " } else { "" };
+                format!("requires {optional}transitive {module}")
+            }
+            Directive::Exports {
+                package,
+                to: modules,
+            } => {
+                format!("exports {package}{}", to(modules))
+            }
+            Directive::Opens {
+                package,
+                to: modules,
+            } => format!("opens {package}{}", to(modules)),
+            Directive::Provides(service) => format!("provides {service}"),
+            Directive::Uses(service) => format!("uses {service}"),
+        };
+        out.push_str(&format!("  {line};\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn write_header(names: &Names, header: &Header, out: &mut String) {
+    if let Some(doc) = &header.doc {
+        out.push_str(doc);
+        out.push('\n');
+    }
+    for annotation in &header.annotations {
+        if let Piece::Annotation(pieces) = annotation {
+            out.push_str(&names.write_all(pieces, &[]));
+            out.push('\n');
+        }
+    }
+}
+
+pub fn package(name: &str, header: &Header, items: &[Item]) -> String {
     let mut declared = HashSet::new();
     let mut used = BTreeSet::new();
     let mut taken = HashSet::new();
+    for piece in &header.annotations {
+        collect(piece, &mut used, &mut taken);
+    }
     for item in items {
         visit(item, &mut |item| {
             if let Body::Type { name, .. } = &item.body {
@@ -70,10 +125,7 @@ pub fn package(name: &str, doc: Option<&str>, items: &[Item]) -> String {
         qualified,
     };
     let mut out = String::new();
-    if let Some(doc) = doc {
-        out.push_str(doc);
-        out.push('\n');
-    }
+    write_header(&names, header, &mut out);
     out.push_str(&format!("package {name};\n\n"));
     if !imports.is_empty() {
         out.push_str(&imports.concat());

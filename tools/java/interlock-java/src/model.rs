@@ -17,8 +17,8 @@ use crate::{
     compiled,
     interface::{Interface, field_text_of},
     project::{
-        Access, ClassName, Kind, Piece, Project, Scope, TypeId, child, children, declarators,
-        is_type, members, modifiers, read_sources, type_kind,
+        Access, ClassName, Directive, Header, Kind, ModuleDeclaration, Piece, Project, Scope,
+        TypeId, child, children, declarators, is_type, members, modifiers, read_sources, type_kind,
     },
 };
 
@@ -157,10 +157,13 @@ pub enum MemberKind {
     Constructor,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Annotation {
     /// What it is inside of, such as `parameters`, or empty if it is on the declaration itself.
     pub part: &'static str,
+    /// Which of the parameters it is inside of, and its name.
+    pub index: usize,
+    pub parameter: String,
     /// Which piece of that part it comes before.
     pub position: usize,
     pub name: ClassName,
@@ -297,6 +300,8 @@ pub struct TypeModel {
     pub members: Vec<Member>,
     pub doc: Option<String>,
     pub annotations: Vec<Annotation>,
+    /// For a class that declares a version for its serialized data.
+    pub serialized: Option<Serialized>,
 }
 
 impl TypeModel {
@@ -319,12 +324,81 @@ impl TypeModel {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PackageModel {
+    pub doc: Option<String>,
+    pub annotations: Vec<Annotation>,
+}
+
+impl PackageModel {
+    fn new(header: Header) -> Self {
+        Self {
+            annotations: inner_annotations("", &header.annotations),
+            doc: header.doc,
+        }
+    }
+}
+
+/// What a module's declaration says to other modules.
+#[derive(Debug)]
+pub struct ModuleModel {
+    pub name: String,
+    pub is_open: bool,
+    pub doc: Option<String>,
+    pub annotations: Vec<Annotation>,
+    /// Packages, with the modules that each is for, or none if it is for all of them.
+    pub exports: Vec<(String, Vec<String>)>,
+    pub opens: Vec<(String, Vec<String>)>,
+    /// The modules that come along with this one, and whether they can be missing at run time.
+    pub requires: Vec<(String, bool)>,
+    pub provides: Vec<String>,
+    pub uses: Vec<String>,
+}
+
+impl ModuleModel {
+    fn new(declaration: ModuleDeclaration) -> Self {
+        let mut model = Self {
+            name: declaration.name,
+            is_open: declaration.is_open,
+            annotations: inner_annotations("", &declaration.header.annotations),
+            doc: declaration.header.doc,
+            exports: Vec::new(),
+            opens: Vec::new(),
+            requires: Vec::new(),
+            provides: Vec::new(),
+            uses: Vec::new(),
+        };
+        for directive in declaration.directives {
+            match directive {
+                Directive::Requires { module, optional } => {
+                    model.requires.push((module, optional));
+                }
+                Directive::Exports { package, to } => model.exports.push((package, to)),
+                Directive::Opens { package, to } => model.opens.push((package, to)),
+                Directive::Provides(service) => model.provides.push(service),
+                Directive::Uses(service) => model.uses.push(service),
+            }
+        }
+        model
+    }
+}
+
+/// What a class writes when it is serialized.
+#[derive(Debug, Clone)]
+pub struct Serialized {
+    /// Its `serialVersionUID`.
+    pub version: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
 /// One version of the interface, with the libraries it was compiled against.
 pub struct Api<'l> {
     pub types: Vec<Rc<TypeModel>>,
-    pub package_docs: HashMap<String, String>,
+    /// The packages that have Javadoc or annotations.
+    pub packages: HashMap<String, PackageModel>,
+    pub modules: Vec<ModuleModel>,
     index: HashMap<ClassName, Rc<TypeModel>>,
-    library: &'l Library,
+    pub library: &'l Library,
     /// The types from the library that have been read.
     compiled: RefCell<HashMap<ClassName, Option<Rc<TypeModel>>>>,
     supers: RefCell<HashMap<ClassName, Rc<Vec<Ty>>>>,
@@ -340,7 +414,7 @@ pub struct Inherited {
 
 impl<'l> Api<'l> {
     pub fn read(root: &Path, library: &'l Library) -> Result<Self> {
-        let sources = read_sources(root, SUFFIX, add_constructor_bodies)?;
+        let sources = read_sources(root, SUFFIX, add_missing_parts)?;
         if sources.is_empty() {
             bail!("no {SUFFIX} files in it");
         }
@@ -348,13 +422,20 @@ impl<'l> Api<'l> {
         let interface = Interface::new(&project)?;
         let mut api = Self {
             types: Vec::new(),
-            package_docs: project.package_docs.clone(),
+            packages: HashMap::new(),
+            modules: Vec::new(),
             index: HashMap::new(),
             library,
             compiled: RefCell::default(),
             supers: RefCell::default(),
             bounds: RefCell::default(),
         };
+        for (name, header) in project.packages()? {
+            api.packages.insert(name, PackageModel::new(header));
+        }
+        for (_, declaration) in project.module_declarations()? {
+            api.modules.push(ModuleModel::new(declaration));
+        }
         let mut types = Vec::new();
         for id in 0..project.types.len() {
             types.push(
@@ -397,7 +478,7 @@ impl<'l> Api<'l> {
             .collect()
     }
 
-    fn erase_one(&self, ty: &Ty, method_bounds: &[Vec<Ty>]) -> Ty {
+    pub fn erase_one(&self, ty: &Ty, method_bounds: &[Vec<Ty>]) -> Ty {
         match ty {
             Ty::Class(name, _) => Ty::Class(name.clone(), Vec::new()),
             Ty::Array(element) => Ty::Array(Box::new(self.erase_one(element, method_bounds))),
@@ -852,10 +933,14 @@ fn first_bound(bounds: &[Ty]) -> Ty {
 }
 
 /// Java's grammar needs constructors to have a body, and `.ilock` files leave it out.
-fn add_constructor_bodies(text: String) -> String {
+fn add_missing_parts(text: String) -> String {
     text.lines()
         .map(|line| match line.strip_suffix(';') {
             Some(start) if is_constructor(start.trim_start()) => format!("{start} {{}}\n"),
+            // Nor do they say what provides a service.
+            Some(start) if start.trim_start().starts_with("provides ") => {
+                format!("{start} with hidden;\n")
+            }
             _ => format!("{line}\n"),
         })
         .collect()
@@ -950,12 +1035,31 @@ impl Reader<'_, '_> {
             members: Vec::new(),
             doc: project.doc(id, ty.node),
             annotations: self.annotations(&scope, ty.node)?,
+            serialized: None,
         };
+        let mut version = None;
+        let mut fields = Vec::new();
         for node in members(ty.node) {
-            if type_kind(node).is_none() {
-                model.members.extend(self.members(id, node)?);
+            if type_kind(node).is_some() {
+                continue;
+            }
+            let modifiers = crate::project::modifiers(node);
+            for member in self.members(id, node)? {
+                if member.name == "serialVersionUID" && member.is_static && member.is_field() {
+                    version.clone_from(&member.value);
+                } else if member.kind == MemberKind::Field
+                    && !member.is_static
+                    && !modifiers.contains(&"transient")
+                {
+                    fields.push((member.name.clone(), member.ty.clone()));
+                }
+                // Private fields are only listed because they are serialized.
+                if member.access != Access::Private {
+                    model.members.push(member);
+                }
             }
         }
+        model.serialized = version.map(|version| Serialized { version, fields });
         if ty.kind == Kind::Enum && model.visible {
             // Every enum has these two.
             let ty = Ty::Class(ty.name.clone(), Vec::new());
@@ -986,16 +1090,23 @@ impl Reader<'_, '_> {
         let mut constructor =
             Member::new(MemberKind::Constructor, name, Ty::Primitive("void".into()));
         self.read_parameters(&scope, node, &mut constructor)?;
-        let parameters = self.interface.parameters(&scope, node)?;
-        constructor.annotations = inner_annotations("parameters", &parameters);
+        constructor.annotations = self.parameter_annotations(&scope, node)?;
         model.components = constructor.parameter_names.clone();
         let mut implied = Vec::new();
-        for (name, ty) in constructor
-            .parameter_names
-            .iter()
-            .zip(&constructor.parameters)
-        {
-            implied.push(Member::new(MemberKind::Method, name.clone(), ty.clone()));
+        let components = constructor.parameter_names.iter();
+        for (i, (name, ty)) in components.zip(&constructor.parameters).enumerate() {
+            let mut accessor = Member::new(MemberKind::Method, name.clone(), ty.clone());
+            // Changes in the others are only reported for the constructor.
+            let annotations = constructor.annotations.iter();
+            let annotations = annotations.filter(|a| a.index == i && a.nullness().is_some());
+            accessor.annotations = annotations
+                .map(|a| Annotation {
+                    part: if a.position == 0 { "" } else { "type" },
+                    index: 0,
+                    ..a.clone()
+                })
+                .collect();
+            implied.push(accessor);
         }
         constructor.access = model.access;
         implied.insert(0, constructor);
@@ -1132,10 +1243,6 @@ impl Reader<'_, '_> {
             pieces.extend(self.project.dimensions(scope, node)?);
             parts.push(("type", pieces));
         }
-        // A record's are on its constructor.
-        if type_kind(node).is_none() && node.child_by_field_name("parameters").is_some() {
-            parts.push(("parameters", self.interface.parameters(scope, node)?));
-        }
         parts.push(("throws", self.interface.throws(scope, node)?));
         for clause in ["superclass", "super_interfaces", "extends_interfaces"] {
             if let Some(clause) = child(node, clause) {
@@ -1146,7 +1253,31 @@ impl Reader<'_, '_> {
         for (part, pieces) in parts {
             annotations.extend(inner_annotations(part, &pieces));
         }
+        for annotation in &mut annotations {
+            // `java.util.@Nullable List` is another way to write `@Nullable List`.
+            if annotation.part == "type" && annotation.position == 0 {
+                annotation.part = "";
+            }
+        }
+        // A record's are on its constructor.
+        if type_kind(node).is_none() && node.child_by_field_name("parameters").is_some() {
+            annotations.extend(self.parameter_annotations(scope, node)?);
+        }
         Ok(annotations)
+    }
+
+    fn parameter_annotations(&self, scope: &Scope, node: Node) -> Result<Vec<Annotation>> {
+        let mut out = Vec::new();
+        let parameters = self.interface.parameter_types(scope, node)?;
+        for (index, (ty, name, mut pieces)) in parameters.into_iter().enumerate() {
+            pieces.extend(ty);
+            for mut annotation in inner_annotations("parameters", &pieces) {
+                annotation.index = index;
+                annotation.parameter.clone_from(&name);
+                out.push(annotation);
+            }
+        }
+        Ok(out)
     }
 
     /// The bounds of each type parameter.
@@ -1262,18 +1393,51 @@ impl Reader<'_, '_> {
 fn inner_annotations(part: &'static str, pieces: &[Piece]) -> Vec<Annotation> {
     let mut position = 0;
     let mut out = Vec::new();
-    for piece in pieces {
+    for (i, piece) in pieces.iter().enumerate() {
+        let is_dot =
+            |piece: Option<&Piece>| matches!(piece, Some(Piece::Text(text)) if text == ".");
         match piece {
             Piece::Annotation(pieces) => out.extend(Annotation::new(part, position, pieces)),
-            Piece::Class(_) | Piece::Var(..) => position += 1,
-            Piece::Text(text) if !text.trim().is_empty() => position += 1,
-            Piece::Text(_) => {}
+            // `Map.@Nullable Entry` is one name, like `Map.Entry`.
+            _ if is_dot(Some(piece)) || is_dot(pieces.get(i + 1)) => {}
+            Piece::Text(text) if text.trim().is_empty() => {}
+            Piece::Class(_) | Piece::Var(..) | Piece::Text(_) => position += 1,
         }
     }
     out
 }
 
+/// From the least to the most that is promised about a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Nullness {
+    Nullable,
+    Unknown,
+    NonNull,
+}
+
 impl Annotation {
+    /// Many libraries have their own version of these, with the same names.
+    pub fn nullness(&self) -> Option<Nullness> {
+        // These describe valid data, so the value can be null until it is checked.
+        if self.name.package.ends_with(".validation.constraints") {
+            return None;
+        }
+        match self.name.path.last()?.as_str() {
+            "Nullable" | "CheckForNull" | "NullableDecl" => Some(Nullness::Nullable),
+            "NonNull" | "Nonnull" | "NotNull" | "NonNullDecl" => Some(Nullness::NonNull),
+            _ => None,
+        }
+    }
+
+    pub fn is_at(&self, other: &Self) -> bool {
+        (self.part, self.index, self.position) == (other.part, other.index, other.position)
+    }
+
+    /// Whether they say the same about the same thing. Parameters can have another name.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.is_at(other) && self.full == other.full
+    }
+
     fn new(part: &'static str, position: usize, pieces: &[Piece]) -> Option<Self> {
         let name = pieces.iter().find_map(|piece| match piece {
             Piece::Class(name) => Some(name.clone()),
@@ -1281,6 +1445,8 @@ impl Annotation {
         })?;
         Some(Self {
             part,
+            index: 0,
+            parameter: String::new(),
             position,
             name,
             short: canonical(pieces),

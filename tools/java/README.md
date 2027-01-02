@@ -26,7 +26,11 @@ public class Dog extends Animal {
 }
 ```
 
-It contains everything that code outside the package can use, with its Javadoc, in declaration order. Private and package-private code is not shown. The one exception is a non-public type that a public member uses, such as a return type. Callers can tell that it exists, so its name and parent types are listed.
+It contains everything that code outside the package can use, with its Javadoc, in declaration order. Private and package-private code is not shown. One exception is a non-public type that a public member uses, such as a return type. Callers can tell that it exists, so its name and parent types are listed.
+
+Some data outlives the program that wrote it. If a public class is `Serializable` and declares a `serialVersionUID`, that number and the fields that are saved are listed too, even if they are private.
+
+A `module-info.java` also gets a file, `module-info.java.ilock`, with what other modules can see: exported and opened packages, transitive requirements, and services.
 
 The files are generated, so change the source instead of editing them, and commit both together.
 
@@ -61,8 +65,26 @@ The grades are:
 - `risk`: can affect some callers.
 - `break`: breaks normal use.
 
-Adding, removing or changing an annotation is a `risk`, because its meaning is up to the tools that read it. Java's own annotations, such as `@Deprecated` and `@Target`, are graded by what they do.
+Adding, removing or changing an annotation is a `risk`, because its meaning is up to the tools that read it. Java's own annotations, such as `@Deprecated` and `@Target`, are graded by what they do. So are the ones named `@Nullable`, `@NonNull` and similar, from any library: returning null more often is a `risk`, and accepting null more often is `ok` for callers.
+
+A change that makes saved data unreadable, such as a new `serialVersionUID`, is a `break`. A field that is no longer saved is a `risk`.
 
 Javadoc changes are listed without a grade, for a person to review.
+
+With `--json`, the output is a list for other programs to read:
+
+```json
+[
+  {
+    "subject": "com.example.pets.Dog",
+    "member": "bark()",
+    "description": "removed",
+    "source": "break",
+    "binary": "break"
+  }
+]
+```
+
+`member` is `null` if the change is about the whole type, package or module. The grades are `null` for Javadoc.
 
 The exit code is 1 if anything is graded `break`.

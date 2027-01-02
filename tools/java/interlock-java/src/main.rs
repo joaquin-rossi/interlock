@@ -38,6 +38,9 @@ enum Action {
         /// The classpath used to compile the new version.
         #[arg(long, default_value = "")]
         new_classpath: OsString,
+        /// Write the changes as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -63,6 +66,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             new,
             old_classpath,
             new_classpath,
+            json,
         } => {
             let report = diff(
                 &old,
@@ -71,7 +75,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &split(&new_classpath),
                 &java_home()?,
             )?;
-            print!("{report}");
+            if json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{report}");
+            }
             Ok(if report.is_breaking() {
                 ExitCode::from(1)
             } else {

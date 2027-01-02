@@ -1,11 +1,16 @@
 //! Decides how the changes between two versions affect callers.
 
+mod annotations;
+mod modules;
+mod serialization;
+
 use std::{collections::HashSet, fmt};
 
 use anyhow::Result;
+use serde_json::{Value, json};
 
 use crate::{
-    model::{Annotation, Api, Member, MemberKind, Ty, TypeModel, list},
+    model::{Api, Member, MemberKind, Ty, TypeModel, list},
     project::{Access, ClassName, Kind},
 };
 
@@ -20,6 +25,7 @@ pub enum Grade {
 }
 
 use Grade::{Break, Ok as Fine, Risk};
+use annotations::{compare_annotations, compare_meta_annotations};
 
 impl fmt::Display for Grade {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -33,11 +39,70 @@ impl fmt::Display for Grade {
 
 #[derive(Debug)]
 pub struct Change {
-    /// The type or package that changed.
+    /// The type, package or module that changed.
     pub subject: String,
+    /// The field, method or constructor that changed, if it is only one of them.
+    pub member: Option<String>,
     pub description: String,
     /// The effect on callers who recompile, and on those who don't. Documentation has no grades.
     pub grades: Option<(Grade, Grade)>,
+}
+
+impl Change {
+    /// The description, with the member that it is about.
+    pub fn text(&self) -> String {
+        match &self.member {
+            Some(member) => format!("{member}: {}", self.description),
+            None => self.description.clone(),
+        }
+    }
+}
+
+/// The changes in one type, package or module.
+struct Changes {
+    subject: String,
+    list: Vec<Change>,
+}
+
+impl Changes {
+    fn new(subject: String) -> Self {
+        let list = Vec::new();
+        Self { subject, list }
+    }
+
+    fn push(
+        &mut self,
+        member: Option<&str>,
+        description: impl Into<String>,
+        grades: Option<(Grade, Grade)>,
+    ) {
+        self.list.push(Change {
+            subject: self.subject.clone(),
+            member: member.map(str::to_owned),
+            description: description.into(),
+            grades,
+        });
+    }
+
+    fn add(
+        &mut self,
+        member: Option<&str>,
+        description: impl Into<String>,
+        source: Grade,
+        binary: Grade,
+    ) {
+        self.push(member, description, Some((source, binary)));
+    }
+
+    fn ungraded(&mut self, member: Option<&str>, description: &str) {
+        self.push(member, description, None);
+    }
+
+    fn extend(&mut self, member: Option<&str>, changes: Vec<(String, (Grade, Grade))>) {
+        for (description, grades) in changes {
+            self.push(member, description, Some(grades));
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +116,21 @@ impl Report {
             .iter()
             .filter_map(|c| c.grades)
             .any(|(a, b)| a.max(b) == Break)
+    }
+
+    /// A list with an object for each change.
+    pub fn to_json(&self) -> String {
+        let grade = |grade: Option<Grade>| grade.map(|grade| grade.to_string());
+        let changes = self.changes.iter().map(|change| {
+            json!({
+                "subject": change.subject,
+                "member": change.member,
+                "description": change.description,
+                "source": grade(change.grades.map(|(source, _)| source)),
+                "binary": grade(change.grades.map(|(_, binary)| binary)),
+            })
+        });
+        format!("{:#}", Value::Array(changes.collect()))
     }
 }
 
@@ -70,7 +150,7 @@ impl fmt::Display for Report {
                 Some((source, binary)) => write!(f, "{source:6}  {binary:6}")?,
                 None => write!(f, "{:6}  {:6}", "-", "-")?,
             }
-            writeln!(f, "  {}", change.description)?;
+            writeln!(f, "  {}", change.text())?;
         }
         Ok(())
     }
@@ -78,25 +158,25 @@ impl fmt::Display for Report {
 
 pub fn compare(old: &Api, new: &Api) -> Result<Report> {
     let mut report = Report::default();
-    let mut packages: Vec<&String> = old
-        .package_docs
-        .keys()
-        .chain(new.package_docs.keys())
-        .collect();
+    modules::compare(old, new, &mut report)?;
+    let mut packages: Vec<&String> = old.packages.keys().chain(new.packages.keys()).collect();
     packages.sort();
     packages.dedup();
     for package in packages {
         let exists = |api: &Api| api.types.iter().any(|ty| ty.name.package == *package);
-        if old.package_docs.get(package) != new.package_docs.get(package)
-            && exists(old)
-            && exists(new)
-        {
-            report.changes.push(Change {
-                subject: format!("package {package}"),
-                description: "Javadoc changed".into(),
-                grades: None,
-            });
+        if !exists(old) || !exists(new) {
+            continue;
         }
+        let [before, after] =
+            [old, new].map(|api| api.packages.get(package).cloned().unwrap_or_default());
+        let mut changes = Changes::new(format!("package {package}"));
+        let annotations =
+            compare_annotations(&before.annotations, &after.annotations, |_| (Risk, Risk));
+        changes.extend(None, annotations);
+        if before.doc != after.doc {
+            changes.ungraded(None, "Javadoc changed");
+        }
+        report.changes.extend(changes.list);
     }
 
     for before in &old.types {
@@ -105,7 +185,7 @@ pub fn compare(old: &Api, new: &Api) -> Result<Report> {
             new,
             before,
             after: before,
-            changes: Vec::new(),
+            changes: Changes::new(before.name.to_string()),
         };
         match new.find(&before.name) {
             Some(after) if after.visible || !before.visible => {
@@ -119,23 +199,14 @@ pub fn compare(old: &Api, new: &Api) -> Result<Report> {
             Some(_) => comparison.change("is no longer public", Break, Break),
             None => comparison.change("removed", Break, Break),
         }
-        let subject = before.name.to_string();
-        report.changes.extend(
-            comparison
-                .changes
-                .into_iter()
-                .map(|(description, grades)| Change {
-                    subject: subject.clone(),
-                    description,
-                    grades,
-                }),
-        );
+        report.changes.extend(comparison.changes.list);
     }
     for after in &new.types {
         let is_new = after.visible && !is_visible(old, &after.name);
         if is_new && outer(new, after).is_none_or(|ty| is_visible(old, &ty.name)) {
             report.changes.push(Change {
                 subject: after.name.to_string(),
+                member: None,
                 description: "added".into(),
                 grades: Some((Fine, Fine)),
             });
@@ -159,13 +230,22 @@ struct Comparison<'a, 'l> {
     new: &'a Api<'l>,
     before: &'a TypeModel,
     after: &'a TypeModel,
-    changes: Vec<(String, Option<(Grade, Grade)>)>,
+    changes: Changes,
 }
 
 impl Comparison<'_, '_> {
     fn change(&mut self, description: impl Into<String>, source: Grade, binary: Grade) {
-        self.changes
-            .push((description.into(), Some((source, binary))));
+        self.changes.add(None, description, source, binary);
+    }
+
+    fn member_change(
+        &mut self,
+        member: &str,
+        description: impl Into<String>,
+        source: Grade,
+        binary: Grade,
+    ) {
+        self.changes.add(Some(member), description, source, binary);
     }
 
     fn compare_type(&mut self) -> Result<()> {
@@ -249,11 +329,17 @@ impl Comparison<'_, '_> {
             self.change("type parameter bounds changed", Risk, Fine);
         }
         self.compare_order();
-        self.compare_annotations("", &before.annotations, &after.annotations);
-        if before.doc != after.doc {
-            self.changes.push(("Javadoc changed".into(), None));
+        if before.kind == Kind::Annotation {
+            compare_meta_annotations(&mut self.changes, &before.annotations, &after.annotations);
         }
-        self.compare_members()
+        let changes =
+            compare_annotations(&before.annotations, &after.annotations, |_| (Risk, Risk));
+        self.changes.extend(None, changes);
+        if before.doc != after.doc {
+            self.changes.ungraded(None, "Javadoc changed");
+        }
+        self.compare_members()?;
+        self.compare_serialization()
     }
 
     fn compare_supertypes(&mut self) -> Result<()> {
@@ -410,8 +496,8 @@ impl Comparison<'_, '_> {
             // A class that isn't abstract lists its own implementations, so this isn't one.
             let concrete = !after.is_abstract && !after.is_interface();
             if let Some(found) = found.filter(|found| !(concrete && found.member.is_abstract)) {
-                let description = format!("{}: now inherited from {}", member.label(), found.owner);
-                self.change(description, Fine, Fine);
+                let description = format!("now inherited from {}", found.owner);
+                self.member_change(&member.label(), description, Fine, Fine);
                 self.compare_member(member, &found.member)?;
                 continue;
             }
@@ -451,7 +537,7 @@ impl Comparison<'_, '_> {
             } else {
                 Break
             };
-            self.change(format!("{}: removed", member.label()), Break, binary);
+            self.member_change(&member.label(), "removed", Break, binary);
         }
         for (index, member) in after.members.iter().enumerate() {
             if matched.contains(&index) {
@@ -496,7 +582,7 @@ impl Comparison<'_, '_> {
         } else {
             "added"
         };
-        self.change(format!("{}: {what}", member.label()), source, binary);
+        self.member_change(&member.label(), what, source, binary);
         Ok(())
     }
 
@@ -509,7 +595,7 @@ impl Comparison<'_, '_> {
             Fine
         };
         if before.kind != after.kind {
-            self.change(format!("{label}: changed to an ordinary field"), Risk, Risk);
+            self.member_change(&label, "changed to an ordinary field", Risk, Risk);
         }
         // Overriding an inherited method keeps the old signature available.
         let links = self.new.links(&self.after.name, before)?;
@@ -551,15 +637,16 @@ impl Comparison<'_, '_> {
             };
             let (old, new) = (old.to_string(), new.to_string());
             let description = if old == new {
-                format!("{label}: {what} {old} now means something else")
+                format!("{what} {old} now means something else")
             } else {
-                format!("{label}: {what} changed from {old} to {new}")
+                format!("{what} changed from {old} to {new}")
             };
-            self.change(description, source, binary);
+            self.member_change(&label, description, source, binary);
         } else if binary == Break {
             // Such as when it moves to a generic parent, where the type is a variable.
-            self.change(
-                format!("{label}: compiled {what} changed to {}", after.erased_ty),
+            self.member_change(
+                &label,
+                format!("compiled {what} changed to {}", after.erased_ty),
                 Fine,
                 Break,
             );
@@ -575,22 +662,23 @@ impl Comparison<'_, '_> {
             };
             let (old, new) = (list(&before.parameters), list(&after.parameters));
             let description = if old == new {
-                format!("{label}: parameters now mean something else")
+                "parameters now mean something else".to_owned()
             } else {
-                format!("{label}: parameters changed to ({new})")
+                format!("parameters changed to ({new})")
             };
-            self.change(description, source, binary);
+            self.member_change(&label, description, source, binary);
         } else if before.variables != after.variables {
             let what = if before.variables.len() == after.variables.len() {
                 "the bounds of its type parameters changed"
             } else {
                 "number of type parameters changed"
             };
-            self.change(format!("{label}: {what}"), Risk, binary);
+            self.member_change(&label, what, Risk, binary);
         } else if binary == Break {
-            self.change(
+            self.member_change(
+                &label,
                 format!(
-                    "{label}: compiled parameters changed to ({})",
+                    "compiled parameters changed to ({})",
                     list(&after.erased_parameters)
                 ),
                 Fine,
@@ -606,111 +694,17 @@ impl Comparison<'_, '_> {
                 && before.parameters == after.parameters
                 && before.parameter_names != after.parameter_names
             {
-                self.change(format!("{label}: parameters renamed"), Fine, Fine);
+                self.member_change(&label, "parameters renamed", Fine, Fine);
             }
-            self.compare_annotations(
-                &format!("{label}: "),
-                &before.annotations,
-                &after.annotations,
-            );
+            let changes = compare_annotations(&before.annotations, &after.annotations, |at| {
+                self.nullness_grades(before, after, at)
+            });
+            self.changes.extend(Some(&label), changes);
             if before.doc != after.doc {
-                self.changes
-                    .push((format!("{label}: Javadoc changed"), None));
+                self.changes.ungraded(Some(&label), "Javadoc changed");
             }
         }
         Ok(())
-    }
-
-    /// `prefix` says what has the annotations. What most annotations mean is up to the tools that
-    /// read them, so only Java's own have rules.
-    fn compare_annotations(&mut self, prefix: &str, before: &[Annotation], after: &[Annotation]) {
-        match (find(before, DEPRECATED), find(after, DEPRECATED)) {
-            (None, Some(_)) => self.change(format!("{prefix}now deprecated"), Fine, Fine),
-            (Some(_), None) => self.change(format!("{prefix}no longer deprecated"), Fine, Fine),
-            (old, new) if old != new => {
-                self.change(format!("{prefix}deprecation changed"), Fine, Fine);
-            }
-            _ => {}
-        }
-        if prefix.is_empty() {
-            self.compare_meta_annotations(before, after);
-        }
-
-        let without = |annotations: &[Annotation], others: &[Annotation]| -> Vec<Annotation> {
-            let is_changed = |a: &&Annotation| !has_own_rule(&a.name) && !others.contains(a);
-            annotations.iter().filter(is_changed).cloned().collect()
-        };
-        let removed = without(before, after);
-        let mut added = without(after, before);
-        let mut changes = Vec::new();
-        for old in removed {
-            // Prefer the same place, in case there are several.
-            let is_same =
-                |new: &&Annotation| new.part == old.part && new.name.path == old.name.path;
-            let new = added
-                .iter()
-                .filter(is_same)
-                .min_by_key(|new| (new.position != old.position, new.full != old.full))
-                .cloned();
-            let place = place(&old);
-            let what = if let Some(new) = &new {
-                added.retain(|a| a != new);
-                if new.full == old.full {
-                    format!("moved {}{place}", old.short)
-                } else if new.short == old.short {
-                    format!("changed {} to {}{place}", old.full, new.full)
-                } else {
-                    format!("changed {} to {}{place}", old.short, new.short)
-                }
-            } else {
-                format!("removed {}{place}", old.short)
-            };
-            changes.push((what, new.unwrap_or(old).name));
-        }
-        for new in added {
-            changes.push((format!("added {}{}", new.short, place(&new)), new.name));
-        }
-        let mut seen = HashSet::new();
-        for (what, name) in changes {
-            if seen.insert(what.clone()) {
-                let harmless = HARMLESS.iter().any(|harmless| name.is(harmless));
-                let grade = if harmless { Fine } else { Risk };
-                self.change(format!("{prefix}{what}"), grade, grade);
-            }
-        }
-    }
-
-    /// What these say about an annotation type decides how it can be used.
-    fn compare_meta_annotations(&mut self, before: &[Annotation], after: &[Annotation]) {
-        let targets = |annotations| find(annotations, TARGET).map(targets);
-        let (old, new) = (targets(before), targets(after));
-        if old != new {
-            if accepts_targets(old.as_deref(), new.as_deref()) {
-                self.change("can be used in more places", Fine, Fine);
-            } else {
-                self.change("can be used in fewer places", Break, Fine);
-            }
-        }
-        match (retention(before), retention(after)) {
-            (2, 0 | 1) => self.change("is no longer available at run time", Risk, Risk),
-            (0 | 1, 2) => self.change("is now available at run time", Fine, Fine),
-            (1, 0) => self.change("is no longer kept in class files", Risk, Fine),
-            (0, 1) => self.change("is now kept in class files", Fine, Fine),
-            _ => {}
-        }
-        match (find(before, INHERITED), find(after, INHERITED)) {
-            (Some(_), None) => self.change("is no longer inherited", Risk, Risk),
-            (None, Some(_)) => self.change("is now inherited", Risk, Risk),
-            _ => {}
-        }
-        match (find(before, REPEATABLE), find(after, REPEATABLE)) {
-            (Some(_), None) => self.change("can no longer be repeated", Break, Fine),
-            (None, Some(_)) => self.change("can now be repeated", Fine, Fine),
-            (old, new) if old != new => {
-                self.change("is repeated in a different container", Risk, Risk);
-            }
-            _ => {}
-        }
     }
 
     fn is_overridable(&self, member: &Member) -> bool {
@@ -724,42 +718,26 @@ impl Comparison<'_, '_> {
         let overridable = self.is_overridable(before);
         let overriders = if overridable { Risk } else { Fine };
         if before.varargs && !after.varargs {
-            self.change(
-                format!("{label}: no longer accepts variable arguments"),
-                Break,
-                Fine,
-            );
+            self.member_change(label, "no longer accepts variable arguments", Break, Fine);
         } else if !before.varargs && after.varargs {
-            self.change(
-                format!("{label}: now accepts variable arguments"),
-                Fine,
-                Fine,
-            );
+            self.member_change(label, "now accepts variable arguments", Fine, Fine);
         }
         match (before.access, after.access) {
             (Access::Public, Access::Protected) => {
                 // Only subclasses can call the constructor of an abstract class.
                 let unused = before.kind == MemberKind::Constructor && self.before.is_abstract;
                 let grade = if unused { Fine } else { Break };
-                self.change(
-                    format!("{label}: changed from public to protected"),
-                    grade,
-                    grade,
-                );
+                self.member_change(label, "changed from public to protected", grade, grade);
             }
             (Access::Protected, Access::Public) => {
-                self.change(
-                    format!("{label}: changed from protected to public"),
-                    overriders,
-                    Fine,
-                );
+                self.member_change(label, "changed from protected to public", overriders, Fine);
             }
             _ => {}
         }
         if !before.is_static && after.is_static {
-            self.change(format!("{label}: became static"), Risk, Break);
+            self.member_change(label, "became static", Risk, Break);
         } else if before.is_static && !after.is_static {
-            self.change(format!("{label}: is no longer static"), Break, Break);
+            self.member_change(label, "is no longer static", Break, Break);
         }
         if !before.is_final && after.is_final {
             // Callers can assign to a field, but only subclasses can override a method.
@@ -768,7 +746,7 @@ impl Comparison<'_, '_> {
             } else {
                 Fine
             };
-            self.change(format!("{label}: became final"), grade, grade);
+            self.member_change(label, "became final", grade, grade);
         }
         if !before.is_abstract && after.is_abstract {
             let (source, binary) = if self.before.extendable {
@@ -776,7 +754,7 @@ impl Comparison<'_, '_> {
             } else {
                 (Fine, Fine)
             };
-            self.change(format!("{label}: became abstract"), source, binary);
+            self.member_change(label, "became abstract", source, binary);
         }
     }
 
@@ -801,7 +779,7 @@ impl Comparison<'_, '_> {
                 Break
             };
             if !covered {
-                self.change(format!("{label}: now throws {ty}"), grade, Fine);
+                self.member_change(label, format!("now throws {ty}"), grade, Fine);
             }
         }
         for ty in old.iter().filter(|ty| !new.contains(ty)) {
@@ -816,7 +794,7 @@ impl Comparison<'_, '_> {
                 Ty::Var(_) => Risk,
                 _ => Break,
             };
-            self.change(format!("{label}: no longer throws {ty}"), grade, Fine);
+            self.member_change(label, format!("no longer throws {ty}"), grade, Fine);
         }
         Ok(())
     }
@@ -829,10 +807,11 @@ impl Comparison<'_, '_> {
         let (old, new) = (show(&before.value), show(&after.value));
         if !before.is_field() {
             match (&before.value, &after.value) {
-                (Some(_), None) => self.change(format!("{label}: default removed"), Break, Risk),
-                (None, _) => self.change(format!("{label}: now has a default"), Fine, Fine),
-                _ => self.change(
-                    format!("{label}: default changed from {old} to {new}"),
+                (Some(_), None) => self.member_change(label, "default removed", Break, Risk),
+                (None, _) => self.member_change(label, "now has a default", Fine, Fine),
+                _ => self.member_change(
+                    label,
+                    format!("default changed from {old} to {new}"),
                     Risk,
                     Risk,
                 ),
@@ -841,11 +820,14 @@ impl Comparison<'_, '_> {
         }
         match (&before.value, &after.value) {
             (Some(_), None) => {
-                self.change(format!("{label}: is no longer a constant"), Break, Risk);
+                self.member_change(label, "is no longer a constant", Break, Risk);
             }
-            (None, _) => self.change(format!("{label}: is now the constant {new}"), Fine, Fine),
-            _ => self.change(
-                format!("{label}: value changed from {old} to {new}"),
+            (None, _) => {
+                self.member_change(label, format!("is now the constant {new}"), Fine, Fine)
+            }
+            _ => self.member_change(
+                label,
+                format!("value changed from {old} to {new}"),
                 Risk,
                 Risk,
             ),
@@ -879,78 +861,4 @@ fn checked(api: &Api, throws: &[Ty]) -> Result<Vec<Ty>> {
 /// Exceptions that can be caught even when nothing throws them.
 fn is_general(ty: &Ty) -> bool {
     matches!(ty, Ty::Class(name, _) if name.is("java.lang.Exception") || name.is("java.lang.Throwable"))
-}
-
-const DEPRECATED: &str = "java.lang.Deprecated";
-const TARGET: &str = "java.lang.annotation.Target";
-const RETENTION: &str = "java.lang.annotation.Retention";
-const INHERITED: &str = "java.lang.annotation.Inherited";
-const REPEATABLE: &str = "java.lang.annotation.Repeatable";
-
-/// Annotations that callers don't notice. Whether an interface can still be written as a lambda is
-/// checked without `@FunctionalInterface`.
-const HARMLESS: [&str; 3] = [
-    "java.lang.FunctionalInterface",
-    "java.lang.SafeVarargs",
-    "java.lang.annotation.Documented",
-];
-
-fn has_own_rule(name: &ClassName) -> bool {
-    [DEPRECATED, TARGET, RETENTION, INHERITED, REPEATABLE]
-        .iter()
-        .any(|known| name.is(known))
-}
-
-fn find<'a>(annotations: &'a [Annotation], name: &str) -> Option<&'a str> {
-    let annotation = annotations.iter().find(|a| a.name.is(name))?;
-    Some(&annotation.full)
-}
-
-/// Where an annotation is, unless it is on the declaration itself.
-fn place(annotation: &Annotation) -> String {
-    match annotation.part {
-        "" => String::new(),
-        part => format!(" in the {part}"),
-    }
-}
-
-/// How long an annotation is kept: 0 in the source, 1 in class files, 2 at run time.
-fn retention(annotations: &[Annotation]) -> u8 {
-    match find(annotations, RETENTION) {
-        Some(retention) if retention.contains("RUNTIME") => 2,
-        Some(retention) if retention.contains("SOURCE") => 0,
-        _ => 1,
-    }
-}
-
-/// The places in a `@Target` annotation, such as `METHOD`.
-fn targets(annotation: &str) -> Vec<String> {
-    let mut targets: Vec<String> = annotation
-        .split("ElementType.")
-        .skip(1)
-        .map(|rest| {
-            let end = rest.find(|c: char| !c.is_ascii_uppercase() && c != '_');
-            rest[..end.unwrap_or(rest.len())].to_owned()
-        })
-        .collect();
-    targets.sort();
-    targets
-}
-
-/// Whether an annotation can still be used everywhere it could be. Without a `@Target` that is
-/// on every declaration, but not on every use of a type.
-fn accepts_targets(old: Option<&[String]>, new: Option<&[String]>) -> bool {
-    let has = |targets: &[String], name: &str| targets.iter().any(|target| target == name);
-    match (old, new) {
-        (_, None) => !old.is_some_and(|old| has(old, "TYPE_USE")),
-        (None, Some(_)) => false,
-        (Some(old), Some(new)) => old.iter().all(|target| {
-            has(new, target)
-                || target == "ANNOTATION_TYPE" && has(new, "TYPE")
-                || matches!(
-                    target.as_str(),
-                    "TYPE" | "ANNOTATION_TYPE" | "TYPE_PARAMETER"
-                ) && has(new, "TYPE_USE")
-        }),
-    }
 }

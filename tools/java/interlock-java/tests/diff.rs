@@ -20,8 +20,8 @@ fn compare(old: &str, new: &str) -> Report {
 /// The changes as `source binary description`.
 fn lines(old: &str, new: &str) -> Vec<String> {
     let show = |change: &interlock_java::Change| match change.grades {
-        Some((source, binary)) => format!("{source} {binary} {}", change.description),
-        None => format!("- - {}", change.description),
+        Some((source, binary)) => format!("{source} {binary} {}", change.text()),
+        None => format!("- - {}", change.text()),
     };
     compare(old, new).changes.iter().map(show).collect()
 }
@@ -438,28 +438,28 @@ fn annotations_inside_types() {
     for (annotated, place) in [
         (
             "public java.util.Map<@N String, String> f(String[] a);",
-            "type",
+            "the type",
         ),
         (
             "public java.util.Map<String, @N String> f(String[] a);",
-            "type",
+            "the type",
         ),
         (
             "public java.util.Map<String, String> f(String @N [] a);",
-            "parameters",
+            "parameter a",
         ),
         (
             "public java.util.Map<String, String> f(@N String[] a);",
-            "parameters",
+            "parameter a",
         ),
     ] {
         assert_eq!(
             change(plain, annotated),
-            [format!("risk risk f(String[]): added @N in the {place}")]
+            [format!("risk risk f(String[]): added @N in {place}")]
         );
         assert_eq!(
             change(annotated, plain),
-            [format!("risk risk f(String[]): removed @N in the {place}")]
+            [format!("risk risk f(String[]): removed @N in {place}")]
         );
         assert_eq!(change(annotated, annotated), [""; 0]);
     }
@@ -513,4 +513,311 @@ fn annotations() {
         ),
         ["ok ok removed @FunctionalInterface"]
     );
+}
+
+#[test]
+fn nullness() {
+    let all = "public @interface Nullable {} public @interface NonNull {}\n";
+    let change = |class: &str, old: &str, new: &str| {
+        let file = |member: &str| format!("{all}public {class} A {{ public A(); {member} }}");
+        lines(&file(old), &file(new))
+    };
+    let closed = |old: &str, new: &str| change("final class", old, new);
+    let (plain, nullable) = ("public String f();", "@Nullable public String f();");
+    assert_eq!(closed(plain, nullable), ["risk risk f(): added @Nullable"]);
+    assert_eq!(closed(nullable, plain), ["ok ok f(): removed @Nullable"]);
+    assert_eq!(
+        closed(plain, "@NonNull public String f();"),
+        ["ok ok f(): added @NonNull"]
+    );
+    assert_eq!(
+        closed(nullable, "@NonNull public String f();"),
+        ["ok ok f(): removed @Nullable", "ok ok f(): added @NonNull"]
+    );
+
+    let (plain, nullable) = (
+        "public void f(int i, String s);",
+        "public void f(int i, @Nullable String s);",
+    );
+    let added = "ok f(int, String): added @Nullable in parameter s";
+    assert_eq!(closed(plain, nullable), [format!("ok {added}")]);
+    // Code that overrides it now has to expect null.
+    assert_eq!(change("class", plain, nullable), [format!("risk {added}")]);
+    assert_eq!(
+        closed(nullable, plain),
+        ["risk risk f(int, String): removed @Nullable in parameter s"]
+    );
+
+    // Another library's annotation means the same, wherever it is.
+    let file = |ty: &str| {
+        format!(
+            "{all}public @interface CheckForNull {{}} public interface A {{ Class<{ty}> f(); }}"
+        )
+    };
+    assert_eq!(
+        lines(&file("@CheckForNull String"), &file("@Nullable String")),
+        ["ok ok f(): changed @CheckForNull to @Nullable in the type"]
+    );
+
+    // A field that can be assigned is both given and asked for.
+    let (plain, nullable) = ("public String x;", "@Nullable public String x;");
+    assert_eq!(closed(plain, nullable), ["risk risk x: added @Nullable"]);
+    assert_eq!(closed(nullable, plain), ["risk risk x: removed @Nullable"]);
+    // It isn't clear whether this is about the array.
+    assert_eq!(
+        closed("@Nullable public String[] f();", "public String[] f();"),
+        ["risk risk f(): removed @Nullable"]
+    );
+    let record = |component: &str| format!("{all}public record R({component} String s) {{}}");
+    assert_eq!(
+        lines(&record(""), &record("@Nullable")),
+        [
+            "ok ok R(String): added @Nullable in parameter s",
+            "risk risk s(): added @Nullable"
+        ]
+    );
+}
+
+/// Writes each version's files, given as `(path, contents)`, and compares them.
+fn compare_files(old: &[(&str, &str)], new: &[(&str, &str)]) -> Report {
+    let write = |files: &[(&str, &str)]| {
+        let folder = tempfile::tempdir().unwrap();
+        let files = files
+            .iter()
+            .map(|(path, text)| (PathBuf::from(path), (*text).to_owned()));
+        write_files(folder.path(), &files.collect()).unwrap();
+        folder
+    };
+    let (old, new) = (write(old), write(new));
+    diff(old.path(), new.path(), &[], &[], &java_home().unwrap()).unwrap()
+}
+
+fn shown(report: &Report) -> Vec<String> {
+    let show = |c: &interlock_java::Change| {
+        let grades = c.grades.map_or("-".into(), |(a, b)| format!("{a} {b}"));
+        format!("{grades} {}: {}", c.subject, c.text())
+    };
+    report.changes.iter().map(show).collect()
+}
+
+#[test]
+fn types_in_null_marked_code_are_not_null() {
+    let jspecify = (
+        "org/jspecify/annotations.java.ilock",
+        "package org.jspecify.annotations;\n
+         public @interface NullMarked {}\npublic @interface NonNull {}\n",
+    );
+    let change = |package: &str, old: &str, new: &str| {
+        let file = |ty: &str| {
+            format!(
+                "{package}\npackage p;\nimport org.jspecify.annotations.*;
+                 public final class A {{\npublic <T> {ty} f();\n}}\n"
+            )
+        };
+        let (old, new) = (file(old), file(new));
+        shown(&compare_files(
+            &[jspecify, ("p.java.ilock", &old)],
+            &[jspecify, ("p.java.ilock", &new)],
+        ))
+    };
+    let removed = "p.A: f(): removed @NonNull";
+    assert_eq!(
+        change("@NullMarked", "@NonNull String", "String"),
+        [format!("ok ok {removed}")]
+    );
+    assert_eq!(
+        change("", "@NonNull String", "String"),
+        [format!("risk risk {removed}")]
+    );
+    // It can stand for a nullable type.
+    assert_eq!(
+        change("@NullMarked", "@NonNull T", "T"),
+        [format!("risk risk {removed}")]
+    );
+}
+
+#[test]
+fn packages() {
+    let change = |old: &str, new: &str| {
+        let file = |header: &str| {
+            format!("{header}\npackage p;\npublic @interface N {{}}\npublic @interface M {{}}\n")
+        };
+        let (old, new) = (file(old), file(new));
+        shown(&compare_files(
+            &[("p.java.ilock", &old)],
+            &[("p.java.ilock", &new)],
+        ))
+    };
+    assert_eq!(
+        change("/** A */\n@N", "/** B */\n@Deprecated\n@M"),
+        [
+            "ok ok package p: now deprecated",
+            "risk risk package p: removed @N",
+            "risk risk package p: added @M",
+            "- package p: Javadoc changed",
+        ]
+    );
+}
+
+#[test]
+fn modules() {
+    let change = |old: &str, new: &str| {
+        let package = ("p.java.ilock", "package p;\npublic class A {}\n");
+        let (old, new) = (old.replace("; ", ";\n"), new.replace("; ", ";\n"));
+        let files = |module| {
+            let mut files = vec![package, ("module-info.java.ilock", module)];
+            files.retain(|(_, text)| !text.is_empty());
+            files
+        };
+        shown(&compare_files(&files(&old), &files(&new)))
+    };
+    let body = |old: &str, new: &str| {
+        let file = |text: &str| format!("module m {{\n{text}\n}}");
+        change(&file(old), &file(new))
+    };
+    assert_eq!(
+        body("exports p;", ""),
+        ["break break module m: no longer exports p"]
+    );
+    assert_eq!(body("", "exports p;"), ["ok ok module m: now exports p"]);
+    assert_eq!(
+        body("exports p;", "exports p to a;"),
+        ["break break module m: no longer exports p to every module"]
+    );
+    assert_eq!(
+        body("exports p to a, b;", "exports p to c, b;"),
+        [
+            "break break module m: no longer exports p to a",
+            "ok ok module m: now exports p to c"
+        ]
+    );
+    assert_eq!(body("exports p to a;", "exports p;").len(), 1);
+    assert_eq!(
+        body("opens p;", ""),
+        ["risk risk module m: no longer opens p"]
+    );
+    assert_eq!(
+        change("module m {\nopens p;\n}", "open module m {\n}"),
+        ["ok ok module m: is now open"]
+    );
+    assert_eq!(
+        body("requires transitive java.sql;", ""),
+        ["break break module m: no longer requires transitive java.sql"]
+    );
+    // This one comes with the other.
+    assert_eq!(
+        body(
+            "requires transitive java.sql; requires transitive java.logging;",
+            "requires transitive java.sql;"
+        ),
+        [""; 0]
+    );
+    assert_eq!(
+        body(
+            "requires transitive java.sql;",
+            "requires static transitive java.sql;"
+        ),
+        ["risk risk module m: java.sql is now optional at run time"]
+    );
+    assert_eq!(
+        body("provides p.S; uses p.T;", ""),
+        [
+            "risk risk module m: no longer provides p.S",
+            "risk risk module m: no longer uses p.T"
+        ]
+    );
+    assert_eq!(
+        change("module m {\n}", "module n {\n}"),
+        ["break break module m: removed", "ok ok module n: added"]
+    );
+    assert_eq!(change("", "module m {\n}"), ["risk risk module m: added"]);
+}
+
+#[test]
+fn serialized_data() {
+    let change = |old: &str, new: &str| {
+        let file = |text: &str| {
+            format!("public final class A implements java.io.Serializable {{ {text} }}")
+        };
+        lines(&file(old), &file(new))
+    };
+    let version = "private static final long serialVersionUID = 1L;";
+    let field = |old: &str, new: &str| {
+        change(
+            &format!("{version} private {old};"),
+            &format!("{version} private {new};"),
+        )
+    };
+    assert_eq!(
+        change(version, &version.replace('1', "2")),
+        ["break break serialVersionUID: changed from 1L to 2L"]
+    );
+    assert_eq!(
+        change(version, ""),
+        ["break break serialVersionUID: removed"]
+    );
+    assert_eq!(change("", version), ["risk risk serialVersionUID: added"]);
+    assert_eq!(
+        field("int a", "int b"),
+        [
+            "risk risk a: is no longer serialized",
+            "ok ok b: is now serialized"
+        ]
+    );
+    let changed = |grade: &str, old: &str, new: &str| {
+        assert_eq!(
+            field(&format!("{old} a"), &format!("{new} a")),
+            [format!(
+                "{grade} {grade} a: serialized type changed from {old} to {new}"
+            )]
+        );
+    };
+    changed("break", "int", "long");
+    changed("break", "int", "Integer");
+    changed("break", "String", "Integer");
+    changed("ok", "String", "Object");
+    changed("risk", "Object", "String");
+    changed("risk", "Class<String>", "Class<Integer>");
+    // Whether callers can use the field doesn't matter.
+    assert_eq!(
+        change(
+            &format!("{version} private int a;"),
+            &format!("{version} public int a;")
+        ),
+        ["ok ok a: added"]
+    );
+    assert_eq!(
+        change(
+            &format!("{version} public int a;"),
+            &format!("{version} public transient int a;")
+        ),
+        ["risk risk a: is no longer serialized"]
+    );
+}
+
+#[test]
+fn json() {
+    let old = "public final class A { public void f(); }";
+    let new = "/** Doc. */\npublic final class A { }";
+    let json: serde_json::Value = serde_json::from_str(&compare(old, new).to_json()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([
+            {
+                "subject": "p.A",
+                "member": null,
+                "description": "Javadoc changed",
+                "source": null,
+                "binary": null
+            },
+            {
+                "subject": "p.A",
+                "member": "f()",
+                "description": "removed",
+                "source": "break",
+                "binary": "break"
+            }
+        ])
+    );
+    assert_eq!(compare(old, old).to_json(), "[]");
 }
